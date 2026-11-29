@@ -31,6 +31,25 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+from cryptography.fernet import Fernet
+
+import ctypes as _ct
+class _DATA_BLOB(_ct.Structure):
+    _fields_ = [("cbData", _ct.c_ulong), ("pbData", _ct.POINTER(_ct.c_byte))]
+def _dpapi_protect(data: bytes) -> bytes:
+    buf = _ct.create_string_buffer(data, len(data))
+    bi = _DATA_BLOB(len(data), _ct.cast(buf, _ct.POINTER(_ct.c_byte)))
+    bo = _DATA_BLOB()
+    if not _ct.windll.crypt32.CryptProtectData(_ct.byref(bi), None, None, None, None, 0, _ct.byref(bo)):
+        raise RuntimeError("CryptProtectData failed")
+    out = _ct.string_at(bo.pbData, bo.cbData); _ct.windll.kernel32.LocalFree(bo.pbData); return out
+def _dpapi_unprotect(data: bytes) -> bytes:
+    buf = _ct.create_string_buffer(data, len(data))
+    bi = _DATA_BLOB(len(data), _ct.cast(buf, _ct.POINTER(_ct.c_byte)))
+    bo = _DATA_BLOB()
+    if not _ct.windll.crypt32.CryptUnprotectData(_ct.byref(bi), None, None, None, None, 0, _ct.byref(bo)):
+        raise RuntimeError("CryptUnprotectData failed")
+    out = _ct.string_at(bo.pbData, bo.cbData); _ct.windll.kernel32.LocalFree(bo.pbData); return out
 import os
 import random
 import re
@@ -595,6 +614,10 @@ class PrivateAppearanceStore:
             self.save()
             return
         try:
+            raw_text = self._fernet().decrypt(raw_text.encode("ascii")).decode("utf-8")
+        except Exception:
+            pass  # 兼容旧明文格式，下面照常 json.loads
+        try:
             raw = json.loads(raw_text)
         except json.JSONDecodeError:
             self.entries = {k: dict(v) for k, v in DEFAULT_PRIVATE_APPEARANCE_SEED.items()}
@@ -624,9 +647,22 @@ class PrivateAppearanceStore:
         if migrated_legacy_star:
             self.save()
 
+    def _key_path(self) -> Path:
+        return self.path.with_name(".private_appearance.key")
+
+    def _fernet(self):
+        kp = self._key_path()
+        if kp.exists():
+            key = _dpapi_unprotect(kp.read_bytes())
+        else:
+            key = Fernet.generate_key()
+            kp.write_bytes(_dpapi_protect(key))
+        return Fernet(key)
+
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(self.entries, ensure_ascii=False, indent=2) + "\n"
+        plaintext = json.dumps(self.entries, ensure_ascii=False).encode("utf-8")
+        payload = self._fernet().encrypt(plaintext).decode("ascii")
         tmp_path = self.path.with_name(f".{self.path.name}.tmp")
         tmp_path.write_text(payload, encoding="utf-8")
         os.replace(tmp_path, self.path)
@@ -2141,7 +2177,7 @@ def build_status_summary(
         extra = "（保留 blunt bangs 例外）" if char_profile.get("id") == "char-yi" else ""
         passed_items.append(f"角色卡与防串词核验通过: {char_profile.get('name')}({char_profile.get('id')}){extra}")
     if private_appearance_tags.strip():
-        passed_items.append(f"私密外貌词已安全拼入身份层: {private_appearance_tags.strip()}")
+        passed_items.append("私密外貌词已拼入身份层（内容已隐藏）")
     else:
         passed_items.append("私密外貌词状态: 本轮未附加私密外貌词（可随时在工作台或角色档案页开关）")
 
@@ -2617,7 +2653,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         print(f"=== 需求拆解 | 角色: {char_prof['name']}({char_prof['id']}) [来源:{char_prof.get('source', 'builtin')}] | 服装: {outfit_id} ===")
         if priv_tags:
-            print(f"已启用私密外貌词: {priv_tags}")
+            print("已启用私密外貌词（内容已隐藏）")
         print(f"需求: {res['demand']}")
         print(f"自动并入专属负向: {res['character']['forbidden_tags']}")
         if res["sanitize_notes"]:
@@ -2634,7 +2670,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for k, v in c["dimensions"].items():
                 print(f"  {k}: {', '.join(v)}")
             print(f"姿态与情绪层: {c['pose_layer']}")
-            print(f"完整正向提示词: {c['positive_prompt']}")
+            pass  # 正向词含私密词，不打印
             print(f"完整负向提示词: {c['negative_prompt']}")
             if c["audit_issues"]:
                 for iss in c["audit_issues"]:
@@ -2756,7 +2792,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 1
 
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        _safe = dict(result)
+        _safe.pop("positive_prompt", None)
+        _safe.pop("negative_prompt", None)
+        print(json.dumps(_safe, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "verify-png":
