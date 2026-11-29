@@ -12,6 +12,7 @@ build_exe.py
 3. 运行 .exe 时，数据文件自动读写在 .exe 同级目录（而非临时 _MEIPASS 解压目录）：
    - flex_memory_bank.jsonl (错题与好动作记忆库)
    - private_appearance.json (独立私密外貌词配置)
+   - outfit_presets.json / private_outfit_presets.json (独立服装预设库 & _私密区隔离库)
    - character_profiles.json / studio_localstorage.json (可选角色覆盖配置)
    - outputs/ (ComfyUI 下载与回读校验后的 PNG 输出目录)
 
@@ -79,6 +80,8 @@ def build_pyinstaller_command(
         "--hidden-import",
         "flex_demand_coach",
         "--hidden-import",
+        "outfit_extractor",
+        "--hidden-import",
         "PIL._tkinter_finder",
         "--hidden-import",
         "PIL.ImageTk",
@@ -95,7 +98,14 @@ def sync_optional_runtime_files(target_dir: Path) -> None:
     顺手复制一份到 .exe 同级目录（绝不覆盖 dist 目录中已有配置）。
     """
     target_dir.mkdir(parents=True, exist_ok=True)
-    for fname in ("flex_memory_bank.jsonl", "private_appearance.json", "character_profiles.json", "studio_localstorage.json"):
+    for fname in (
+        "flex_memory_bank.jsonl",
+        "private_appearance.json",
+        "outfit_presets.json",
+        "private_outfit_presets.json",
+        "character_profiles.json",
+        "studio_localstorage.json",
+    ):
         src = SCRIPT_DIR / fname
         dst = target_dir / fname
         if src.exists() and not dst.exists():

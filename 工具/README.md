@@ -9,11 +9,14 @@
 | 文件 / 目录 | 作用 | 是否受 GitHub 拉取影响 |
 | :--- | :--- | :--- |
 | `工具/flex_demand_coach.py` | 核心引擎 & CLI（五维度拆解、底线审计、记忆库、ComfyUI 全链路与 PNG 校验） | 代码文件，随仓库更新 |
+| `工具/outfit_extractor.py` | 备份包/合集服装词提取引擎（自动跳过 `0 bytes`/`.crswap`，隔离 `_私密区`） | 代码文件，随仓库更新 |
 | `工具/dp_coach_app.py` | 现代化桌面客户端（默认柔和浅色主题，支持浅/深切换） | 代码文件，随仓库更新 |
 | `工具/build_exe.py` / `工具/打包.bat` | PyInstaller 打包脚本（生成 `dist\DPCoachStudio\DPCoachStudio.exe`） | 代码文件，随仓库更新 |
-| `工具/AI使用指南_添加错题与好动作.md` | **给 AI 与自己的错题/好动作录入规范与命令速查** | 文档文件，随仓库更新 |
+| `工具/AI使用指南_添加错题与好动作.md` | **给 AI 与自己的错题/好动作与服装预设规范速查** | 文档文件，随仓库更新 |
 | `flex_memory_bank.jsonl` | 本地错题与好动作记忆库（首次运行自动生成，已加入 `.gitignore`） | **不受影响**（保留本地数据） |
 | `private_appearance.json` | 独立「私密外貌词」配置（支持按角色或全局 `*` 开关与编辑，已加入 `.gitignore`） | **不受影响**（保留本地数据） |
+| `outfit_presets.json` | 公共服装预设库（内置 56 条官方服装 + 合集公开区提取，已加入 `.gitignore`） | **不受影响**（保留本地数据） |
+| `private_outfit_presets.json` | `合集/_私密区` 隔离服装预设库（默认不与公共库混用，已加入 `.gitignore`） | **不受影响**（保留本地数据） |
 | `character_profiles.json` / `studio_localstorage.json` | 可选角色/服装覆盖配置（自动忽略 `bodyType`，已加入 `.gitignore`） | **不受影响**（保留本地数据） |
 | `outputs/` | ComfyUI 下载与 PNG 元数据校验输出目录（已加入 `.gitignore`） | **不受影响**（保留本地数据） |
 
@@ -58,6 +61,25 @@ python 工具/dp_coach_app.py
 
 ---
 
-## 4. 给 AI 添加错题与好动作
+## 4. 从《可爱》备份包提取服装词与检索选用
+
+```bash
+# 1. 从备份压缩包或本地《可爱》目录提取服装词与预设（自动跳过 0 bytes 与 .crswap，隔离 _私密区）
+python 工具/flex_demand_coach.py extract-outfits 可爱项目-备份适配包.zip
+
+# 2. 按名称或关键词检索服装预设
+python 工具/flex_demand_coach.py search-outfits "女仆"
+python 工具/flex_demand_coach.py list-outfits --query "JK"
+
+# 3. 直接按预设 ID 或关键词在出图/拆解中使用
+python 工具/flex_demand_coach.py coach --character char-lan --outfit "女仆" --demand "优雅提裙站姿"
+```
+
+> 在桌面端 **「1. 工作台」** 可通过 **「服装检索」** 实时关键词筛选；在 **「3. 角色档案 & 私密外貌词」→「服装预设库」** 可一键导入 `.zip` 或扫描《可爱》目录，并默认将 `_私密区` 服装隔离管理。
+
+---
+
+## 5. 给 AI 添加错题、好动作与选用服装预设
 
 请直接查看或让你的 AI 阅读：[`工具/AI使用指南_添加错题与好动作.md`](./AI使用指南_添加错题与好动作.md)。
+

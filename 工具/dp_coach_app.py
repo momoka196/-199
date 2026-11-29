@@ -23,6 +23,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import flex_demand_coach as core  # noqa: E402
+import outfit_extractor  # noqa: E402
 
 
 CATEGORY_LABELS_ZH: Dict[str, str] = {
@@ -40,7 +41,7 @@ CATEGORY_LABELS_ZH: Dict[str, str] = {
 # ==============================================================================
 
 class CoachAppController:
-    """封装记忆库、多角色档案、独立私密外貌词、五维度拆解、状态核对与 ComfyUI 全链路执行逻辑。"""
+    """封装记忆库、多角色档案、独立私密外貌词、服装预设库（隔离 _私密区）、五维度拆解与 ComfyUI 全链路执行逻辑。"""
 
     def __init__(
         self,
@@ -48,21 +49,43 @@ class CoachAppController:
         profiles_path: Path = core.DEFAULT_PROFILES_PATH,
         private_path: Path = core.DEFAULT_PRIVATE_APPEARANCE_PATH,
         localstorage_path: Optional[str] = None,
+        outfit_path: Path = core.DEFAULT_OUTFIT_PRESETS_PATH,
+        private_outfit_path: Path = core.DEFAULT_PRIVATE_OUTFITS_PATH,
     ):
         self.memory_path = Path(memory_path)
         self.profiles_path = Path(profiles_path)
         self.private_path = Path(private_path)
+        self.outfit_path = Path(outfit_path)
+        self.private_outfit_path = Path(private_outfit_path)
         self.localstorage_path = localstorage_path
         self.memory = core.MemoryBank(self.memory_path)
         self.private_store = core.PrivateAppearanceStore(self.private_path)
-        self.chars, self.outfits = core.load_merged_profiles(self.profiles_path, self.localstorage_path)
+        self.outfit_store = outfit_extractor.OutfitPresetStore(
+            public_path=self.outfit_path,
+            private_path=self.private_outfit_path,
+            auto_seed=True,
+        )
+        self.chars, self.outfits = core.load_merged_profiles(
+            self.profiles_path,
+            self.localstorage_path,
+            outfit_file=self.outfit_path,
+            private_outfit_file=self.private_outfit_path,
+            include_private_outfits=False,
+        )
 
-    def reload_all(self, localstorage_path: Optional[str] = None) -> None:
+    def reload_all(self, localstorage_path: Optional[str] = None, include_private_outfits: bool = False) -> None:
         if localstorage_path is not None:
             self.localstorage_path = localstorage_path
         self.memory.load()
         self.private_store.load()
-        self.chars, self.outfits = core.load_merged_profiles(self.profiles_path, self.localstorage_path)
+        self.outfit_store.load()
+        self.chars, self.outfits = core.load_merged_profiles(
+            self.profiles_path,
+            self.localstorage_path,
+            outfit_file=self.outfit_path,
+            private_outfit_file=self.private_outfit_path,
+            include_private_outfits=include_private_outfits,
+        )
 
     def get_locked_summary_lines(self) -> List[str]:
         return core.verify_locked_config_integrity()
@@ -86,8 +109,56 @@ class CoachAppController:
     def list_character_keys(self) -> List[str]:
         return list(self.chars.keys())
 
-    def list_outfit_keys(self) -> List[str]:
-        return list(self.outfits.keys())
+    def get_outfit_pool(self, include_private: bool = False) -> Dict[str, Dict[str, Any]]:
+        pool = {k: dict(v) for k, v in core.OUTFIT_PRESETS.items()}
+        for k, v in self.outfit_store.to_outfit_dict(include_private=include_private).items():
+            pool[k] = dict(v)
+        for k, v in self.outfits.items():
+            if k not in pool and (include_private or not v.get("is_private")):
+                pool[k] = dict(v)
+        return pool
+
+    def list_outfit_keys(self, include_private: bool = False) -> List[str]:
+        return list(self.get_outfit_pool(include_private=include_private).keys())
+
+    def search_outfits(self, query: str = "", include_private: bool = False) -> List[Dict[str, Any]]:
+        results = self.outfit_store.search(query=query, include_private=include_private)
+        seen = {r["id"] for r in results}
+        builtin_hits = core.search_outfit_presets(dict(core.OUTFIT_PRESETS), query)
+        if not query.strip():
+            for oid, o in reversed(list(core.OUTFIT_PRESETS.items())):
+                if oid not in seen:
+                    results.insert(
+                        0,
+                        {
+                            "id": oid,
+                            "name": o.get("name", oid),
+                            "style": "内置默认",
+                            "outfit_layer": o["outfit_layer"],
+                            "is_private": False,
+                            "source": "builtin",
+                        },
+                    )
+        else:
+            for o in builtin_hits:
+                oid = str(o.get("id", ""))
+                if oid and oid not in seen:
+                    results.append(
+                        {
+                            "id": oid,
+                            "name": o.get("name", oid),
+                            "style": "内置默认",
+                            "outfit_layer": o["outfit_layer"],
+                            "is_private": False,
+                            "source": "builtin",
+                        }
+                    )
+        return results
+
+    def import_outfits_from_source(self, source_path: Path) -> Dict[str, Any]:
+        report = self.outfit_store.import_from_source(Path(source_path))
+        self.reload_all(include_private_outfits=False)
+        return report
 
     def list_private_scopes(self) -> List[str]:
         scopes = ["*"] + [cid for cid in self.chars.keys() if cid != "*"]
@@ -112,9 +183,11 @@ class CoachAppController:
         char_id: str,
         outfit_id: Optional[str],
         custom_outfit: str = "",
+        include_private_outfits: bool = False,
     ) -> Tuple[Dict[str, Any], str, str]:
         prof = core.resolve_character_profile(char_id, self.chars)
-        oid, olayer = core.resolve_outfit_layer(prof, self.outfits, outfit_id, custom_outfit)
+        pool = self.get_outfit_pool(include_private=include_private_outfits)
+        oid, olayer = core.resolve_outfit_layer(prof, pool, outfit_id, custom_outfit)
         return prof, oid, olayer
 
     def generate_candidates(
@@ -127,8 +200,11 @@ class CoachAppController:
         framing_mode: str = "auto",
         count: int = 4,
         use_private: bool = True,
+        include_private_outfits: bool = False,
     ) -> Dict[str, Any]:
-        prof, oid, olayer = self.resolve_char_and_outfit(char_id, outfit_id, custom_outfit)
+        prof, oid, olayer = self.resolve_char_and_outfit(
+            char_id, outfit_id, custom_outfit, include_private_outfits=include_private_outfits
+        )
         priv_tags = self.get_effective_private_tags(prof["id"], use_private=use_private)
         return core.generate_pose_candidates(
             demand=demand,
@@ -151,8 +227,11 @@ class CoachAppController:
         pose_layer: str,
         extra_neg: str = "",
         use_private: bool = True,
+        include_private_outfits: bool = False,
     ) -> Tuple[core.AuditReport, str, str, Dict[str, Any]]:
-        prof, _oid, olayer = self.resolve_char_and_outfit(char_id, outfit_id, custom_outfit)
+        prof, _oid, olayer = self.resolve_char_and_outfit(
+            char_id, outfit_id, custom_outfit, include_private_outfits=include_private_outfits
+        )
         priv_tags = self.get_effective_private_tags(prof["id"], use_private=use_private)
         report = core.audit_pose_and_extras(
             pose_prompt=pose_layer,
@@ -190,8 +269,11 @@ class CoachAppController:
         prefix: Optional[str],
         dry_run: bool = False,
         use_private: bool = True,
+        include_private_outfits: bool = False,
     ) -> Dict[str, Any]:
-        prof, oid, olayer = self.resolve_char_and_outfit(char_id, outfit_id, custom_outfit)
+        prof, oid, olayer = self.resolve_char_and_outfit(
+            char_id, outfit_id, custom_outfit, include_private_outfits=include_private_outfits
+        )
         priv_tags = self.get_effective_private_tags(prof["id"], use_private=use_private)
         return core.run_comfyui_generation(
             server_url=server_url,
@@ -479,13 +561,21 @@ def launch_desktop_app() -> int:
 
     var_char = ctk.StringVar(value="char-lan")
     var_outfit = ctk.StringVar(value="softgirl_sailor")
+    var_outfit_search = ctk.StringVar(value="")
+    var_include_priv_outfits = ctk.BooleanVar(value=False)
     var_custom_outfit = ctk.StringVar(value="")
     var_use_private = ctk.BooleanVar(value=True)
+    outfit_label_to_id: Dict[str, str] = {}
+    outfit_id_to_label: Dict[str, str] = {}
+
+    def _selected_outfit_id() -> str:
+        raw = var_outfit.get()
+        return outfit_label_to_id.get(raw, raw)
 
     grid_ro = ctk.CTkFrame(role_body, fg_color="transparent")
     grid_ro.pack(fill="x", pady=(0, 5))
     grid_ro.grid_columnconfigure(1, weight=1)
-    grid_ro.grid_columnconfigure(3, weight=1)
+    grid_ro.grid_columnconfigure(3, weight=2)
 
     ctk.CTkLabel(grid_ro, text="角色", font=(ui_font, 11, "bold"), text_color=C_TEXT).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
     opt_char = ctk.CTkOptionMenu(grid_ro, variable=var_char, values=["char-lan"], font=(ui_font, 11), height=28, fg_color=C_PRIMARY_BTN, button_color=C_PRIMARY_HOVER, dynamic_resizing=False)
@@ -495,8 +585,30 @@ def launch_desktop_app() -> int:
     opt_outfit = ctk.CTkOptionMenu(grid_ro, variable=var_outfit, values=["softgirl_sailor"], font=(ui_font, 11), height=28, fg_color=C_PRIMARY_BTN, button_color=C_PRIMARY_HOVER, dynamic_resizing=False)
     opt_outfit.grid(row=0, column=3, sticky="ew", pady=3)
 
-    ctk.CTkLabel(grid_ro, text="自定义服装", font=(ui_font, 11, "bold"), text_color=C_TEXT).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=3)
-    ctk.CTkEntry(grid_ro, textvariable=var_custom_outfit, placeholder_text="留空则使用上方服装预设", font=(mono_font, 11), height=28, fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=1, column=1, columnspan=3, sticky="ew", pady=3)
+    ctk.CTkLabel(grid_ro, text="服装检索", font=(ui_font, 11, "bold"), text_color=C_TEXT).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=3)
+    ent_outfit_search = ctk.CTkEntry(
+        grid_ro,
+        textvariable=var_outfit_search,
+        placeholder_text="关键词筛选（如 女仆 / 水手 / JK / 毛衣 / 露肩）",
+        font=(ui_font, 11),
+        height=28,
+        fg_color=C_CARD_ALT,
+        border_color=C_BORDER,
+    )
+    ent_outfit_search.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(0, 8), pady=3)
+
+    sw_priv_outfits = ctk.CTkSwitch(
+        grid_ro,
+        text="含 _私密区服装",
+        variable=var_include_priv_outfits,
+        font=(ui_font, 10),
+        text_color=C_MUTED,
+        progress_color=C_PRIMARY_BTN,
+    )
+    sw_priv_outfits.grid(row=1, column=3, sticky="e", pady=3)
+
+    ctk.CTkLabel(grid_ro, text="自定义服装", font=(ui_font, 11, "bold"), text_color=C_TEXT).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=3)
+    ctk.CTkEntry(grid_ro, textvariable=var_custom_outfit, placeholder_text="留空则使用上方选定服装预设", font=(mono_font, 11), height=28, fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=2, column=1, columnspan=3, sticky="ew", pady=3)
 
     # 独立私密外貌词快捷区
     priv_quick_box = ctk.CTkFrame(role_body, fg_color=C_PRIV_BG, border_width=1, border_color=C_PRIV_BORDER, corner_radius=10)
@@ -976,31 +1088,49 @@ def launch_desktop_app() -> int:
         try:
             _rep, fpos, fneg, summary = controller.audit_pose(
                 var_char.get(),
-                var_outfit.get(),
+                _selected_outfit_id(),
                 var_custom_outfit.get(),
                 pose_now,
                 use_private=bool(var_use_private.get()),
+                include_private_outfits=bool(var_include_priv_outfits.get()),
             )
             update_full_preview_box(fpos, fneg)
             render_status_summary(summary)
         except Exception:
             pass
 
-    def on_character_changed(*_args: Any) -> None:
+    def refresh_char_and_outfit_info() -> None:
         cid = var_char.get()
         if cid not in controller.chars:
             return
         prof = controller.chars[cid]
-        if prof.get("default_outfit") in controller.outfits and not var_custom_outfit.get().strip():
-            var_outfit.set(prof["default_outfit"])
+        oid = _selected_outfit_id()
+        pool = controller.get_outfit_pool(include_private=bool(var_include_priv_outfits.get()))
+        oinfo = pool.get(oid, {})
+        outfit_line = f"当前服装: {oinfo.get('name', oid)} ({oid})"
+        if oinfo.get("is_private"):
+            outfit_line += " [_私密区隔离]"
+        if oinfo.get("outfit_layer"):
+            outfit_line += f"\n服装词: {oinfo.get('outfit_layer', '')}"
         src = prof.get("source", "builtin")
         lbl_char_info.configure(
             text=(
                 f"角色: {prof.get('name')} ({cid}) | 来源: {src}\n"
                 f"公开外貌层: {prof.get('identity_layer', '')}\n"
-                f"专属防串负向: {prof.get('forbidden_tags', '')}"
+                f"专属防串负向: {prof.get('forbidden_tags', '')}\n"
+                f"{outfit_line}"
             )
         )
+
+    def on_character_changed(*_args: Any) -> None:
+        cid = var_char.get()
+        if cid not in controller.chars:
+            return
+        prof = controller.chars[cid]
+        def_oid = str(prof.get("default_outfit", ""))
+        if def_oid in outfit_id_to_label and not var_custom_outfit.get().strip() and not var_outfit_search.get().strip():
+            var_outfit.set(outfit_id_to_label[def_oid])
+        refresh_char_and_outfit_info()
         refresh_private_quick_banner()
         sync_prompt_preview_from_pose()
 
@@ -1011,19 +1141,45 @@ def launch_desktop_app() -> int:
     sw_use_private.configure(command=on_private_switch_toggle)
     btn_sync_preview.configure(command=sync_prompt_preview_from_pose)
 
+    def filter_outfit_dropdown(select_first: bool = False) -> None:
+        q = var_outfit_search.get().strip()
+        inc_priv = bool(var_include_priv_outfits.get())
+        hits = controller.search_outfits(query=q, include_private=inc_priv)
+        prev_id = _selected_outfit_id()
+        outfit_label_to_id.clear()
+        outfit_id_to_label.clear()
+        labels: List[str] = []
+        for item in hits:
+            oid = str(item["id"])
+            zh = str(item.get("name", oid)).strip()
+            priv_tag = "[私] " if item.get("is_private") else ""
+            short_zh = zh if len(zh) <= 18 else zh[:17] + "…"
+            lbl = f"{priv_tag}{short_zh} ({oid})"
+            outfit_label_to_id[lbl] = oid
+            outfit_id_to_label[oid] = lbl
+            labels.append(lbl)
+        if not labels:
+            labels = ["(无匹配服装，请更换关键词)"]
+        opt_outfit.configure(values=labels)
+        if not select_first and prev_id in outfit_id_to_label:
+            var_outfit.set(outfit_id_to_label[prev_id])
+        elif labels and labels[0] in outfit_label_to_id:
+            var_outfit.set(labels[0])
+        refresh_char_and_outfit_info()
+        sync_prompt_preview_from_pose()
+
     def refresh_char_dropdowns() -> None:
         char_keys = controller.list_character_keys()
         opt_char.configure(values=char_keys)
         if var_char.get() not in char_keys and char_keys:
             var_char.set(char_keys[0])
-        outfit_keys = controller.list_outfit_keys()
-        opt_outfit.configure(values=outfit_keys)
-        if var_outfit.get() not in outfit_keys and outfit_keys:
-            var_outfit.set(outfit_keys[0])
+        filter_outfit_dropdown(select_first=False)
         on_character_changed()
 
     opt_char.configure(command=lambda _v: on_character_changed())
-    opt_outfit.configure(command=lambda _v: sync_prompt_preview_from_pose())
+    opt_outfit.configure(command=lambda _v: (refresh_char_and_outfit_info(), sync_prompt_preview_from_pose()))
+    sw_priv_outfits.configure(command=lambda: filter_outfit_dropdown(select_first=False))
+    ent_outfit_search.bind("<KeyRelease>", lambda _e: filter_outfit_dropdown(select_first=True))
 
     def show_candidate(idx: int) -> None:
         res = cand_state.get("result")
@@ -1057,13 +1213,14 @@ def launch_desktop_app() -> int:
         try:
             res = controller.generate_candidates(
                 char_id=var_char.get(),
-                outfit_id=var_outfit.get(),
+                outfit_id=_selected_outfit_id(),
                 custom_outfit=var_custom_outfit.get(),
                 demand=demand,
                 scraped_tags=txt_scraped.get("1.0", "end").strip(),
                 framing_mode=var_framing.get(),
                 count=int(var_count.get()),
                 use_private=bool(var_use_private.get()),
+                include_private_outfits=bool(var_include_priv_outfits.get()),
             )
         except Exception as exc:
             messagebox.showerror("拆解失败", str(exc))
@@ -1107,10 +1264,11 @@ def launch_desktop_app() -> int:
         try:
             report, full_pos, full_neg, summary = controller.audit_pose(
                 var_char.get(),
-                var_outfit.get(),
+                _selected_outfit_id(),
                 var_custom_outfit.get(),
                 pose_text,
                 use_private=bool(var_use_private.get()),
+                include_private_outfits=bool(var_include_priv_outfits.get()),
             )
         except Exception as exc:
             messagebox.showerror("核对异常", str(exc))
@@ -1149,7 +1307,7 @@ def launch_desktop_app() -> int:
             res = controller.run_generation(
                 server_url=var_server.get().strip(),
                 char_id=var_char.get(),
-                outfit_id=var_outfit.get(),
+                outfit_id=_selected_outfit_id(),
                 custom_outfit=var_custom_outfit.get(),
                 pose_layer=pose_text,
                 output_dir=Path(var_outdir.get()),
@@ -1157,6 +1315,7 @@ def launch_desktop_app() -> int:
                 prefix=var_prefix.get().strip() or None,
                 dry_run=True,
                 use_private=bool(var_use_private.get()),
+                include_private_outfits=bool(var_include_priv_outfits.get()),
             )
         except Exception as exc:
             messagebox.showerror("Dry-Run 失败", str(exc))
@@ -1185,13 +1344,14 @@ def launch_desktop_app() -> int:
         params = {
             "server_url": var_server.get().strip(),
             "char_id": var_char.get(),
-            "outfit_id": var_outfit.get(),
+            "outfit_id": _selected_outfit_id(),
             "custom_outfit": var_custom_outfit.get(),
             "pose_layer": pose_text,
             "output_dir": Path(var_outdir.get()),
             "seed": seed_val,
             "prefix": var_prefix.get().strip() or None,
             "use_private": bool(var_use_private.get()),
+            "include_private_outfits": bool(var_include_priv_outfits.get()),
         }
 
         def worker() -> None:
@@ -1783,6 +1943,192 @@ def launch_desktop_app() -> int:
 
     btn_load_ls.configure(command=on_load_localstorage)
 
+    # --- 卡片 C: 服装预设库检索 & 备份包提取（隔离 _私密区，跳过 0 bytes 与 .crswap） ---
+    outfits_mgr_body = make_card(
+        chars_scroll,
+        "服装预设库 · 检索与备份包提取 (outfit_presets.json)",
+        "自动跳过 0 bytes / .crswap · 合集/_私密区 隔离存放",
+        border_color=C_BORDER,
+    )
+
+    outfit_ctrl = ctk.CTkFrame(outfits_mgr_body, fg_color="transparent")
+    outfit_ctrl.pack(fill="x", pady=(0, 6))
+
+    var_tab3_outfit_q = ctk.StringVar(value="")
+    var_tab3_outfit_priv = ctk.BooleanVar(value=False)
+
+    ctk.CTkLabel(outfit_ctrl, text="关键词检索:", font=(ui_font, 11, "bold"), text_color=C_TEXT).pack(side="left", padx=(0, 6))
+    ent_tab3_outfit_q = ctk.CTkEntry(
+        outfit_ctrl,
+        textvariable=var_tab3_outfit_q,
+        width=210,
+        height=28,
+        placeholder_text="输入名称/风格/英文词（如 女仆/JK/毛衣）",
+        font=(ui_font, 11),
+        fg_color=C_CARD_ALT,
+        border_color=C_BORDER,
+    )
+    ent_tab3_outfit_q.pack(side="left", padx=(0, 8))
+
+    btn_tab3_outfit_search = ctk.CTkButton(outfit_ctrl, text="🔍 检索", width=72, height=28, font=(ui_font, 11, "bold"), fg_color=C_PRIMARY_BTN, hover_color=C_PRIMARY_HOVER)
+    btn_tab3_outfit_search.pack(side="left", padx=(0, 10))
+
+    sw_tab3_outfit_priv = ctk.CTkSwitch(
+        outfit_ctrl,
+        text="显示 _私密区隔离服装",
+        variable=var_tab3_outfit_priv,
+        font=(ui_font, 11),
+        text_color=C_MUTED,
+        progress_color=C_PRIMARY_BTN,
+    )
+    sw_tab3_outfit_priv.pack(side="left", padx=(0, 10))
+
+    btn_import_dir = ctk.CTkButton(
+        outfit_ctrl,
+        text="📂 扫描《可爱》目录",
+        width=136,
+        height=28,
+        font=(ui_font, 11, "bold"),
+        fg_color=C_CARD_ALT,
+        hover_color=C_BORDER,
+        border_width=1,
+        border_color=C_BORDER,
+        text_color=C_TEXT,
+    )
+    btn_import_dir.pack(side="right", padx=(6, 0))
+
+    btn_import_zip = ctk.CTkButton(
+        outfit_ctrl,
+        text="📥 导入备份包 (.zip)",
+        width=142,
+        height=28,
+        font=(ui_font, 11, "bold"),
+        fg_color=C_SUCCESS_BTN,
+        hover_color=C_SUCCESS_HOVER,
+    )
+    btn_import_zip.pack(side="right")
+
+    lbl_outfit_stats = ctk.CTkLabel(outfits_mgr_body, text="", font=(ui_font, 11), text_color=C_ACCENT, anchor="w", justify="left")
+    lbl_outfit_stats.pack(fill="x", pady=(0, 6))
+
+    outfits_list_box = ctk.CTkFrame(outfits_mgr_body, fg_color="transparent")
+    outfits_list_box.pack(fill="x")
+
+    def apply_outfit_to_workbench(oid: str, is_priv: bool) -> None:
+        if is_priv:
+            var_include_priv_outfits.set(True)
+        var_outfit_search.set("")
+        var_custom_outfit.set("")
+        filter_outfit_dropdown(select_first=False)
+        if oid in outfit_id_to_label:
+            var_outfit.set(outfit_id_to_label[oid])
+        refresh_char_and_outfit_info()
+        sync_prompt_preview_from_pose()
+        tabview.set(TAB1_NAME)
+
+    def refresh_outfits_catalog() -> None:
+        for child in outfits_list_box.winfo_children():
+            child.destroy()
+
+        pub_cnt = len(controller.outfit_store.public_outfits) + len(core.OUTFIT_PRESETS)
+        priv_cnt = len(controller.outfit_store.private_outfits)
+        inc_priv = bool(var_tab3_outfit_priv.get())
+        hits = controller.search_outfits(query=var_tab3_outfit_q.get().strip(), include_private=inc_priv)
+        lbl_outfit_stats.configure(
+            text=f"公共服装库: {pub_cnt} 条（{controller.outfit_path.name}）  |  "
+                 f"_私密区隔离库: {priv_cnt} 条（{controller.private_outfit_path.name}）  |  "
+                 f"当前命中: {len(hits)} 条（界面最多展示前 40 条）"
+        )
+
+        if not hits:
+            ctk.CTkLabel(outfits_list_box, text="未检索到匹配的服装预设。", font=(ui_font, 12), text_color=C_MUTED).pack(pady=12)
+            return
+
+        for item in hits[:40]:
+            is_priv = bool(item.get("is_private"))
+            oc = ctk.CTkFrame(
+                outfits_list_box,
+                fg_color=C_PRIV_BG if is_priv else C_CARD_ALT,
+                border_width=1,
+                border_color=C_PRIV_BORDER if is_priv else C_BORDER,
+                corner_radius=10,
+            )
+            oc.pack(fill="x", pady=(0, 5))
+            top = ctk.CTkFrame(oc, fg_color="transparent")
+            top.pack(fill="x", padx=10, pady=(6, 2))
+
+            badge = "🔒 [_私密区隔离] " if is_priv else "👗 "
+            ctk.CTkLabel(
+                top,
+                text=f"{badge}{item.get('name')}   ({item.get('id')})   ·   {item.get('style', '')}",
+                font=(ui_font, 11, "bold"),
+                text_color=C_ACCENT if is_priv else C_TEXT,
+                anchor="w",
+            ).pack(side="left")
+
+            ctk.CTkButton(
+                top,
+                text="选用到工作台 →",
+                width=114,
+                height=24,
+                font=(ui_font, 10, "bold"),
+                fg_color=C_PRIMARY_BTN,
+                hover_color=C_PRIMARY_HOVER,
+                command=lambda target_id=item["id"], priv_flag=is_priv: apply_outfit_to_workbench(target_id, priv_flag),
+            ).pack(side="right")
+
+            olbl = ctk.CTkLabel(
+                oc,
+                text=f"服装词: {item.get('outfit_layer', '')}\n来源: {item.get('source', '')}",
+                font=(mono_font, 10),
+                text_color=C_MUTED,
+                justify="left",
+                anchor="w",
+                wraplength=960,
+            )
+            olbl.pack(fill="x", padx=10, pady=(0, 6))
+            bind_auto_wrap(olbl, container_widget=oc, min_wrap=400, padding=28)
+
+    def _run_outfit_import(src_path: Path) -> None:
+        try:
+            rep = controller.import_outfits_from_source(src_path)
+        except Exception as exc:
+            messagebox.showerror("提取服装预设失败", str(exc))
+            return
+        refresh_char_dropdowns()
+        refresh_outfits_catalog()
+        st = rep["stats"]
+        messagebox.showinfo(
+            "服装词与预设提取完成",
+            f"来源: {st['source_path']}\n"
+            f"自动跳过: 0 bytes 空文件 {st['skipped_zero_byte']} 个 / .crswap 临时文件 {st['skipped_crswap']} 个\n"
+            f"公共服装库: +{rep['public_added']} 新增 / {rep['public_updated']} 更新 / 共 {rep['public_total']} 条\n"
+            f"_私密区隔离库: +{rep['private_added']} 新增 / {rep['private_updated']} 更新 / 共 {rep['private_total']} 条（独立存放）",
+        )
+
+    def on_import_zip_click() -> None:
+        fpath = filedialog.askopenfilename(
+            title="选择《可爱项目-备份适配包.zip》",
+            initialdir=str(core.BASE_RUNTIME_DIR.parent),
+            filetypes=[("ZIP 压缩包", "*.zip"), ("所有文件", "*.*")],
+        )
+        if fpath:
+            _run_outfit_import(Path(fpath))
+
+    def on_import_dir_click() -> None:
+        dpath = filedialog.askdirectory(
+            title="选择《可爱》项目根目录",
+            initialdir=str(core.BASE_RUNTIME_DIR.parent),
+        )
+        if dpath:
+            _run_outfit_import(Path(dpath))
+
+    btn_tab3_outfit_search.configure(command=refresh_outfits_catalog)
+    ent_tab3_outfit_q.bind("<Return>", lambda _e: refresh_outfits_catalog())
+    sw_tab3_outfit_priv.configure(command=refresh_outfits_catalog)
+    btn_import_zip.configure(command=on_import_zip_click)
+    btn_import_dir.configure(command=on_import_dir_click)
+
     # ------------------------------------------------------------------
     # 后台任务消息轮询（线程安全更新 UI）
     # ------------------------------------------------------------------
@@ -1818,6 +2164,7 @@ def launch_desktop_app() -> int:
     refresh_char_dropdowns()
     refresh_memory_cards()
     refresh_chars_view()
+    refresh_outfits_catalog()
     load_private_scope_into_form(var_priv_scope.get())
     root.after(120, poll_queue)
     root.mainloop()

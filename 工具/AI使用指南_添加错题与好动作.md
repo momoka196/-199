@@ -107,14 +107,46 @@ python 工具/flex_demand_coach.py import-memory 你的旧记忆文件路径.jso
 
 ---
 
-## 五、附：直接发给你的 AI 的工作指令（可复制使用）
+## 五、如何让 AI 检索与选用《可爱》沉淀的服装预设
+
+工具已内置并支持从 `可爱项目-备份适配包.zip`（或本地《可爱》目录）沉淀服装预设到 `outfit_presets.json`（常规公共库）与 `private_outfit_presets.json`（`合集/_私密区` 隔离库），**且所有服装词均经过体型/年龄词与内置 `bodyType` 严格隔离过滤**。
+
+### 1. 常用服装检索与导入命令
+```bash
+# 提取/更新备份包中的服装词与预设（自动跳过 0 bytes 空文件与 .crswap 临时文件）
+python 工具/flex_demand_coach.py extract-outfits 可爱项目-备份适配包.zip
+
+# 按名称或关键词检索公共服装预设
+python 工具/flex_demand_coach.py search-outfits "女仆"
+python 工具/flex_demand_coach.py list-outfits --query "水手"
+
+# 仅当明确需要查看或使用 合集/_私密区 隔离服装时，才显式加 --include-private / --include-private-outfits
+python 工具/flex_demand_coach.py search-outfits "关键词" --include-private
+
+# 直接在 coach / audit / generate 中按 ID 或中文关键词指定服装
+python 工具/flex_demand_coach.py coach --character char-yi --outfit "露肩粉毛衣" --demand "坐在床边微笑看着镜头"
+```
+
+### 2. 已沉淀的 56+ 核心服装分类速查（AI 可直接按 ID 或关键词选用）
+- **校园 / 校服背带与开衫**：`outfit-doc-pinafore`（文档标准校服背带裙）、`outfit-school-gray-cardigan`（深灰开衫）、`outfit-school-beige-cardigan`（米色开衫）、`outfit-school-blue-sweater`（浅蓝小熊麻花毛衣）、`outfit-school-gray-pinafore`（灰背带裙）
+- **JK / JS / 幼儿园制服**：`outfit-jk-sailor-short`、`outfit-jk-gray-cardigan`（盖手萌袖）、`outfit-jk-blazer-plaid`、`outfit-jk-sailor-long-black`、`outfit-jk-sailor-summer-light`、`outfit-jk-camel-sweater-vest`、`outfit-jk-cream-blazer`、`outfit-jk-loose-socks-gal`、`outfit-js-randoseru-cardigan`、`outfit-js-sailor-dress`、`outfit-js-suspender-skirt`、`outfit-js-winter-cape`、`outfit-jp-kindergarten-blue`、`outfit-jp-kindergarten-pink`、`outfit-jp-kindergarten-check`
+- **女仆 / 洛丽塔 / 舞台 / 节日**：`outfit-maid-classic`（经典黑白女仆）、`outfit-frilled-maid-apron`（荷叶边女仆围裙）、`outfit-strawberry-lolita`、`outfit-gothic-lolita`、`outfit-sweet-tea-party`、`outfit-starry-tea-dress`、`outfit-idol-stage`、`outfit-nurse-cute`、`outfit-witch-halloween`
+- **日常 / 居家 / 露肩 / 卫衣**：`softgirl_sailor`（默认宽松水手服）、`outfit-off-shoulder-black-sweater`、`outfit-off-shoulder-pink-sweater`、`outfit-white-shirt-black-cardigan`、`outfit-gray-tshirt-camisole`、`outfit-black-sweatshirt`、`outfit-autumn-trench-red-scarf`、`outfit-black-hoodie-street`、`outfit-pink-offshoulder-dress`、`outfit-bat-pajamas`、`outfit-bunny-hoodie`、`outfit-oversized-hoodie`、`outfit-pastel-cardigan-beret`
+- **和风 / 社团 / 泳装 / 雨衣**：`outfit-peach-yukata`、`outfit-miko-shrine`、`outfit-jp-kyudo-hakama`、`outfit-jp-taisho-roman`、`outfit-jp-summer-festival-jinbei`、`outfit-swimsuit-blue-onepiece`、`outfit-swimsuit-pink-frill`、`outfit-yellow-raincoat`、`outfit-gym-bloomers`、`outfit-sporty-tracksuit`
+- **合集卡片额外提取**：扫描 `可爱项目-备份适配包.zip` 还会自动沉淀 `合集/` 中的独特变体（如 `card-outfit-final-out-00830` 白蕾丝连衣裙+蓝外套、`card-outfit-final-out-00831` 浅蓝吊带连衣裙、`card-outfit-final-out-00567` 粉红露肩粗针织毛衣、`card-outfit-final-out-00064-00001` 浅蓝毛衣+白荷叶睡裙等）。
+
+---
+
+## 六、附：直接发给你的 AI 的工作指令（可复制使用）
 
 你可以把下面这段话直接发给你的 AI 助手：
 
 > 请先阅读仓库里的 `工具/README.md` 和 `工具/AI使用指南_添加错题与好动作.md`。  
-> 以后我们每次复盘出图问题或总结出好用的动作写法时：  
+> 以后我们每次复盘出图问题、总结好动作或换穿服装时：  
 > 1. **不要改动**底模、三 LoRA 顺序与权重（尤其是 chenbin 必须是 `0.55`）、采样参数（`36 / 5.5 / er_sde / simple / 768×1024`）以及内置体型隔离规则；  
 > 2. 姿态与情绪层允许你自由写，不需要死卡构图/半身/坐姿写法；  
 > 3. 如果某个写法容易画崩，请用 `python 工具/flex_demand_coach.py add-mistake ...` 录入错题本（写清楚 `triggers`、`fix`、`reason` 和正反例）；  
 > 4. 如果某个动作片段效果很好，请用 `python 工具/flex_demand_coach.py add-good ...` 录入好动作库（写清楚中英文 `keywords`、`tags` 和 `note`）；  
-> 5. 录入后执行 `list-memory` 或 `audit` 确认已生效。
+> 5. 需要换衣服时，优先用 `python 工具/flex_demand_coach.py search-outfits "关键词"` 查找已沉淀的服装预设，并在 `coach` / `generate` 中通过 `--outfit` 选用（默认不读取 `_私密区`）；  
+> 6. 录入后执行 `list-memory` 或 `audit` 确认已生效。
+

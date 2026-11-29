@@ -46,6 +46,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+_CUR_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_CUR_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_CUR_SCRIPT_DIR))
+
+import outfit_extractor  # noqa: E402
+
 
 # ==============================================================================
 # 1. 铁律固定配置（任何运行模式均不可更改）
@@ -292,6 +298,8 @@ DEFAULT_MEMORY_PATH = BASE_RUNTIME_DIR / "flex_memory_bank.jsonl"
 DEFAULT_PROFILES_PATH = BASE_RUNTIME_DIR / "character_profiles.json"
 DEFAULT_LOCALSTORAGE_PATH = BASE_RUNTIME_DIR / "studio_localstorage.json"
 DEFAULT_PRIVATE_APPEARANCE_PATH = BASE_RUNTIME_DIR / "private_appearance.json"
+DEFAULT_OUTFIT_PRESETS_PATH = BASE_RUNTIME_DIR / "outfit_presets.json"
+DEFAULT_PRIVATE_OUTFITS_PATH = BASE_RUNTIME_DIR / "private_outfit_presets.json"
 DEFAULT_OUTPUT_DIR = BASE_RUNTIME_DIR / "outputs"
 
 
@@ -367,13 +375,25 @@ def _ingest_localstorage_characters(
 def load_merged_profiles(
     profiles_file: Path = DEFAULT_PROFILES_PATH,
     localstorage_arg: Optional[str] = None,
+    outfit_file: Path = DEFAULT_OUTFIT_PRESETS_PATH,
+    private_outfit_file: Path = DEFAULT_PRIVATE_OUTFITS_PATH,
+    include_private_outfits: bool = False,
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
     """
     加载角色与服装配置，优先级：
     内置 CHARACTER_PROFILES < character_profiles.json < 页面 localStorage 配置（若存在，以页面实际配置为准）。
+    服装库包含：内置默认 3 条 + 独立沉淀的 outfit_presets.json（默认隔离 _私密区，仅在显式开启 include_private_outfits 时才合并）+ character_profiles.json 扩展服装。
     """
     chars = {k: dict(v) for k, v in CHARACTER_PROFILES.items()}
     outfits = {k: dict(v) for k, v in OUTFIT_PRESETS.items()}
+
+    outfit_store = outfit_extractor.OutfitPresetStore(
+        public_path=outfit_file,
+        private_path=private_outfit_file,
+        auto_seed=True,
+    )
+    for oid, oinfo in outfit_store.to_outfit_dict(include_private=include_private_outfits).items():
+        outfits[oid] = dict(oinfo)
 
     if profiles_file.exists():
         data = json.loads(profiles_file.read_text(encoding="utf-8"))
@@ -416,6 +436,43 @@ def resolve_character_profile(
     raise ValueError(f"未找到角色 '{character_query}'。当前可用角色: {available}")
 
 
+def search_outfit_presets(
+    outfits: Dict[str, Dict[str, Any]],
+    query: str = "",
+) -> List[Dict[str, Any]]:
+    """按 ID、中文名称、风格、关键词或英文服装词检索可用服装预设。"""
+    q = (query or "").strip().lower()
+    if not q:
+        return [dict(v) for v in outfits.values()]
+    tokens = [tok for tok in re.split(r"[\s,，+/]+", q) if tok]
+    scored: List[Tuple[int, Dict[str, Any]]] = []
+    for oid, o in outfits.items():
+        name = str(o.get("name", "")).lower()
+        style = str(o.get("style", "")).lower()
+        layer = str(o.get("outfit_layer", "")).lower()
+        kws = " ".join(str(k).lower() for k in o.get("keywords", []))
+        blob = f"{oid.lower()} {name} {style} {kws} {layer}"
+        if not all(tok in blob for tok in tokens):
+            continue
+        score = 0
+        if q == oid.lower() or q == name:
+            score += 100
+        for tok in tokens:
+            if tok in name:
+                score += 10
+            if tok in oid.lower():
+                score += 8
+            if tok in style:
+                score += 5
+            if tok in kws:
+                score += 4
+            if tok in layer:
+                score += 2
+        scored.append((score, dict(o)))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [x[1] for x in scored]
+
+
 def resolve_outfit_layer(
     char_profile: Dict[str, Any],
     outfits: Dict[str, Dict[str, Any]],
@@ -429,10 +486,15 @@ def resolve_outfit_layer(
         o = outfits[target_oid]
         return str(o.get("id", target_oid)), str(o["outfit_layer"])
     for oid, o in outfits.items():
-        if str(o.get("name", "")).strip().lower() == target_oid.lower():
-            return oid, str(o["outfit_layer"])
-    available = ", ".join(f"{oid}({o.get('name', oid)})" for oid, o in outfits.items())
-    raise ValueError(f"未找到服装预设 '{target_oid}'。当前可用服装: {available}")
+        if oid.lower() == target_oid.lower() or str(o.get("name", "")).strip().lower() == target_oid.lower():
+            return str(o.get("id", oid)), str(o["outfit_layer"])
+    # 支持按预设名称/关键词模糊匹配直接选用
+    matched = search_outfit_presets(outfits, target_oid)
+    if matched:
+        best = matched[0]
+        return str(best.get("id", target_oid)), str(best["outfit_layer"])
+    sample = ", ".join(f"{oid}({o.get('name', oid)})" for oid, o in list(outfits.items())[:12])
+    raise ValueError(f"未找到服装预设 '{target_oid}'（共 {len(outfits)} 条预设，可用 list-outfits --query 检索）。示例: {sample}")
 
 
 def save_character_to_file(
@@ -2290,6 +2352,23 @@ def build_cli() -> argparse.ArgumentParser:
         action="store_true",
         help="本次运行临时关闭私密外貌词拼接",
     )
+    parser.add_argument(
+        "--outfit-file",
+        type=Path,
+        default=DEFAULT_OUTFIT_PRESETS_PATH,
+        help=f"公共服装预设库 JSON 路径（默认: {DEFAULT_OUTFIT_PRESETS_PATH}）",
+    )
+    parser.add_argument(
+        "--private-outfit-file",
+        type=Path,
+        default=DEFAULT_PRIVATE_OUTFITS_PATH,
+        help=f"私密区隔离服装预设库 JSON 路径（默认: {DEFAULT_PRIVATE_OUTFITS_PATH}）",
+    )
+    parser.add_argument(
+        "--include-private-outfits",
+        action="store_true",
+        help="显式允许检索或选用来自 合集/_私密区 的隔离服装预设（默认关闭）",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_coach = sub.add_parser("coach", help="按五维度灵活拆解需求与抓取 Tag，输出多组差异化候选")
@@ -2375,6 +2454,20 @@ def build_cli() -> argparse.ArgumentParser:
     p_sp.add_argument("--enable", choices=["true", "false"], default="true", help="是否启用")
     p_sp.add_argument("--note", default="", help="备注")
 
+    p_eo = sub.add_parser("extract-outfits", help="从备份包(.zip)或《可爱》项目目录提取并沉淀服装词与预设（自动跳过 0 bytes 与 .crswap，隔离 _私密区）")
+    p_eo.add_argument("source_path", type=Path, help="备份压缩包（如 可爱项目-备份适配包.zip）或本地《可爱》目录路径")
+    p_eo.add_argument("--json", action="store_true", help="以 JSON 格式输出提取统计报告")
+
+    p_lo = sub.add_parser("list-outfits", help="列出或检索已沉淀的服装预设（支持名称/关键词搜索，默认隔离 _私密区）")
+    p_lo.add_argument("--query", default="", help="按名称、风格或关键词检索（如 女仆、水手服、JK、毛衣）")
+    p_lo.add_argument("--include-private", action="store_true", help="包含隔离存放的 _私密区服装预设")
+    p_lo.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+
+    p_so = sub.add_parser("search-outfits", help="按关键词快捷检索服装预设")
+    p_so.add_argument("query", help="检索关键词（如 女仆、JK、露肩、幼儿园）")
+    p_so.add_argument("--include-private", action="store_true", help="包含隔离存放的 _私密区服装预设")
+    p_so.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+
     return parser
 
 
@@ -2382,8 +2475,69 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_cli()
     args = parser.parse_args(argv)
     memory = MemoryBank(args.memory)
-    chars, outfits = load_merged_profiles(args.profiles, args.localstorage_json)
+    include_priv_outfits = bool(getattr(args, "include_private_outfits", False) or getattr(args, "include_private", False))
+    chars, outfits = load_merged_profiles(
+        args.profiles,
+        args.localstorage_json,
+        outfit_file=args.outfit_file,
+        private_outfit_file=args.private_outfit_file,
+        include_private_outfits=include_priv_outfits,
+    )
     private_store = PrivateAppearanceStore(args.private_file)
+    outfit_store = outfit_extractor.OutfitPresetStore(
+        public_path=args.outfit_file,
+        private_path=args.private_outfit_file,
+        auto_seed=True,
+    )
+
+    if args.command == "extract-outfits":
+        report = outfit_store.import_from_source(args.source_path)
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
+        st = report["stats"]
+        print("=== 服装词与预设提取完成 ===")
+        print(f"来源: {st['source_path']}")
+        print(f"跳过文件: 0 bytes 空文件 {st['skipped_zero_byte']} 个 | .crswap 临时文件 {st['skipped_crswap']} 个")
+        print(f"解析预设表: presets.ts={st['parsed_presets_ts']} 条 | 预设全表.md={st['parsed_presets_md']} 条")
+        print(
+            f"扫描合集: 公开卡片 {st['scanned_public_cards']} 张 (+无卡工作流 {st['scanned_public_workflows']}) | "
+            f"_私密区卡片 {st['scanned_private_cards']} 张 (+无卡工作流 {st['scanned_private_workflows']})"
+        )
+        print(
+            f"公共服装库 ({report['public_path']}): 新增 {report['public_added']} 条 / 更新 {report['public_updated']} 条 / 合计 {report['public_total']} 条"
+        )
+        print(
+            f"私密区隔离库 ({report['private_path']}): 新增 {report['private_added']} 条 / 更新 {report['private_updated']} 条 / 合计 {report['private_total']} 条（默认与常规预设隔离）"
+        )
+        return 0
+
+    if args.command in ("list-outfits", "search-outfits"):
+        results = outfit_store.search(query=args.query, include_private=include_priv_outfits)
+        if not args.query:
+            # 补充内置基础 3 条（如 softgirl_sailor）方便总览
+            seen_ids = {r["id"] for r in results}
+            for oid, o in OUTFIT_PRESETS.items():
+                if oid not in seen_ids:
+                    results.insert(0, {"id": oid, "name": o.get("name", oid), "style": "内置默认", "outfit_layer": o["outfit_layer"], "is_private": False, "source": "builtin"})
+        else:
+            # 也检索内置基础 3 条
+            extra_hits = search_outfit_presets({k: v for k, v in OUTFIT_PRESETS.items()}, args.query)
+            seen_ids = {r["id"] for r in results}
+            for eh in extra_hits:
+                if eh.get("id") not in seen_ids:
+                    results.append({"id": eh.get("id"), "name": eh.get("name"), "style": "内置默认", "outfit_layer": eh.get("outfit_layer"), "is_private": False, "source": "builtin"})
+
+        if getattr(args, "json", False):
+            print(json.dumps(results, ensure_ascii=False, indent=2))
+            return 0
+        scope_note = "公共 + _私密区(隔离库)" if include_priv_outfits else "仅公共库(_私密区已隔离)"
+        print(f"=== 服装预设检索结果 ({len(results)} 条 | 范围: {scope_note} | 关键词: {args.query or '全部'}) ===")
+        for o in results:
+            badge = "[_私密区隔离] " if o.get("is_private") else ""
+            print(f"- {badge}{o['id']} | {o.get('name')} | {o.get('style', '')}")
+            print(f"  tags: {o.get('outfit_layer')}")
+        return 0
 
     if args.command == "list-characters":
         print("=== 可用角色档案 (CHARACTER_PROFILES) ===")

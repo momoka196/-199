@@ -9,6 +9,8 @@ coverage/
 # Local user data & build outputs (keep out of GitHub)
 工具/flex_memory_bank.jsonl
 工具/private_appearance.json
+工具/outfit_presets.json
+工具/private_outfit_presets.json
 工具/character_profiles.json
 工具/studio_localstorage.json
 工具/outputs/
