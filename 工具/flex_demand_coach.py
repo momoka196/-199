@@ -742,6 +742,86 @@ class MemoryBank:
         self.records.append(record)
         return record
 
+    def import_from_file(self, src_path: Path) -> Tuple[int, int]:
+        """
+        导入以前学过的错题与好动作（支持 .jsonl 或 .json）。
+        返回: (新增条数, 跳过重复条数)
+        """
+        src = Path(src_path)
+        if not src.exists():
+            raise FileNotFoundError(f"未找到待导入的记忆文件: {src}")
+
+        raw_text = src.read_text(encoding="utf-8").strip()
+        if not raw_text:
+            return 0, 0
+
+        incoming: List[Dict[str, Any]] = []
+        if src.suffix.lower() == ".json":
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, list):
+                incoming = [x for x in parsed if isinstance(x, dict)]
+            elif isinstance(parsed, dict):
+                if isinstance(parsed.get("records"), list):
+                    incoming.extend(x for x in parsed["records"] if isinstance(x, dict))
+                for m in parsed.get("mistakes", []):
+                    if isinstance(m, dict):
+                        item = dict(m)
+                        item.setdefault("kind", "mistake")
+                        incoming.append(item)
+                for g in parsed.get("good_poses", []):
+                    if isinstance(g, dict):
+                        item = dict(g)
+                        item.setdefault("kind", "good_pose")
+                        incoming.append(item)
+        else:
+            for line_no, line in enumerate(raw_text.splitlines(), start=1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        incoming.append(obj)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"导入文件 {src} 第 {line_no} 行 JSON 解析失败: {exc}") from exc
+
+        existing_sigs = set()
+        for r in self.records:
+            sig = (
+                str(r.get("kind", "")),
+                str(r.get("character", "*")).lower(),
+                tuple(sorted(str(x).lower() for x in r.get("triggers", []))),
+                tuple(sorted(str(x).lower() for x in r.get("tags", []))),
+            )
+            existing_sigs.add(sig)
+
+        added = 0
+        skipped = 0
+        for rec in incoming:
+            kind = rec.get("kind")
+            if kind not in ("mistake", "good_pose"):
+                continue
+            item = dict(rec)
+            item.setdefault("character", "*")
+            sig = (
+                str(kind),
+                str(item.get("character", "*")).lower(),
+                tuple(sorted(str(x).lower() for x in item.get("triggers", []))),
+                tuple(sorted(str(x).lower() for x in item.get("tags", []))),
+            )
+            if sig in existing_sigs:
+                skipped += 1
+                continue
+            # 防止外部导入旧 ID 与当前库碰撞：若 ID 已存在则重新编号
+            existing_ids = {str(r.get("id", "")) for r in self.records}
+            if item.get("id") in existing_ids:
+                item.pop("id", None)
+            self.append(item)
+            existing_sigs.add(sig)
+            added += 1
+
+        return added, skipped
+
     @staticmethod
     def _matches_character(rec: Dict[str, Any], char_profile: Optional[Dict[str, Any]]) -> bool:
         rec_char = str(rec.get("character", "*")).strip().lower()
@@ -2038,6 +2118,9 @@ def build_cli() -> argparse.ArgumentParser:
     p_list.add_argument("--character", default="", help="按角色 ID 过滤（空则显示全部，'*' 仅全局）")
     p_list.add_argument("--query", default="", help="按关键词过滤")
 
+    p_imp = sub.add_parser("import-memory", help="从外部 JSONL/JSON 文件导入以前记录的错题与好动作")
+    p_imp.add_argument("src_path", type=Path, help="外部 .jsonl 或 .json 记忆文件路径")
+
     p_gen = sub.add_parser("generate", help="执行 ComfyUI 全链路出图 + 下载 + PNG 元数据回读验证")
     p_gen.add_argument("--character", default="char-lan", help="角色 ID、中文名或别名（默认: char-lan/蓝）")
     p_gen.add_argument("--outfit", default=None, help="服装预设 ID")
@@ -2204,6 +2287,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if q and q not in blob:
                 continue
             print(json.dumps(r, ensure_ascii=False))
+        return 0
+
+    if args.command == "import-memory":
+        added, skipped = memory.import_from_file(args.src_path)
+        print(f"导入完成：新增 {added} 条，跳过重复 {skipped} 条（目标库: {memory.path}）")
         return 0
 
     if args.command == "generate":
