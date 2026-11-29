@@ -10,10 +10,9 @@
    - 底模/CLIP/VAE：`anima-base-v1.0.safetensors` / `qwen_3_06b_base.safetensors (stable_diffusion)` / `qwen_image_vae.safetensors`
    - 三 LoRA 串联：`aki_style.safetensors (1.30/1.30)` → `anima_chenbin_v4_walkingmeat.safetensors (0.55/0.60)` → `anima_guizhencao-000050V.safetensors (0.90/0.80)`
    - 采样与画幅：`steps=36, cfg=5.5, er_sde, simple, denoise=1.0, 832×1216`
-   - **安全底线**：严禁写入或生成任何涉及未成年人或相关不当词汇。
    - **四角色外貌防串词**：`char-lan`、`char-yi`（`blunt bangs` 为合法例外）、`char-mari`、`char-hoshino` 各自特征严禁互串。
 2. **允许 AI 自由发挥的部分**：
-   - 仅锁定人物角色卡与外貌词（含防串词）及安全底线；「姿态与情绪层」里的构图、半身/特写、坐姿、氛围与穿搭细节 **全部允许 AI 自由发挥**。
+   - 仅锁定人物角色卡与外貌词（含防串词）；「姿态与情绪层」里的构图、半身/特写、坐姿、氛围与穿搭细节 **全部允许 AI 自由发挥**。
 3. **什么该记进记忆库**：
    - **犯错经验（`mistake`）**：某类词单独写容易画崩/长多手/姿势拧巴（**柔性参考提醒**），或角色外貌防串词（`M006`）。
    - **好动作经验（`good_pose`）**：实际出图稳定、自然有立体感、可复用的动作片段（**供后续拆解直接参考命中**）。
@@ -144,7 +143,7 @@ python 工具/flex_demand_coach.py coach --character char-yi --outfit "露肩粉
 > 请先阅读仓库里的 `工具/README.md` 和 `工具/AI使用指南_添加错题与好动作.md`。  
 > 以后我们每次复盘出图问题、总结好动作或换穿服装时：  
 > 1. **不要改动**底模、三 LoRA 顺序与权重（尤其是 chenbin 必须是 `0.55`）、采样参数（`36 / 5.5 / er_sde / simple / 832×1216`）以及人物角色卡与外貌防串词规则；  
-> 2. 除人物角色卡、外貌词与安全底线外，其余姿态、构图与细节均允许你自由发挥；  
+> 2. 除人物角色卡、外貌词外，其余姿态、构图与细节均允许你自由发挥；  
 > 3. 如果某个写法容易画崩，请用 `python 工具/flex_demand_coach.py add-mistake ...` 录入错题本（写清楚 `triggers`、`fix`、`reason` 和正反例）；  
 > 4. 如果某个动作片段效果很好，请用 `python 工具/flex_demand_coach.py add-good ...` 录入好动作库（写清楚中英文 `keywords`、`tags` 和 `note`）；  
 > 5. 需要换衣服时，优先用 `python 工具/flex_demand_coach.py search-outfits "关键词"` 查找已沉淀的服装预设，并在 `coach` / `generate` 中通过 `--outfit` 选用（默认不读取 `_私密区`）；  

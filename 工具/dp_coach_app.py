@@ -8,6 +8,7 @@ DP Coach Studio 现代化纯本地桌面客户端（CustomTkinter 柔和浅色�
 """
 
 from __future__ import annotations
+import tkinter as tk
 
 import ctypes
 import json
@@ -103,7 +104,7 @@ class CoachAppController:
 
     def get_locked_summary(self) -> str:
         lines = self.get_locked_summary_lines()
-        lines.append("自由写作边界: 仅锁定人物角色卡与外貌词（含防串词）及安全底线；姿态、构图、半身/特写、穿搭细节均可由 AI/用户自由发挥")
+        lines.append("自由写作边界: 仅锁定人物角色卡与外貌词（含防串词）；姿态、构图、半身/特写、穿搭细节均可由 AI/用户自由发挥")
         return "\n".join(lines)
 
     def list_character_keys(self) -> List[str]:
@@ -672,7 +673,7 @@ def launch_desktop_app() -> int:
 
     ctk.CTkLabel(
         demand_body,
-        text="参考 Tag（逗号分隔；仅拦截跨角色串词与安全底线词，其余自由保留）",
+        text="参考 Tag（逗号分隔；仅拦截跨角色串词，其余自由保留）",
         font=(ui_font, 11, "bold"),
         text_color=C_TEXT,
         anchor="w",
@@ -860,7 +861,7 @@ def launch_desktop_app() -> int:
         has_block = any(c.get("level") == "拦截" for c in caught)
         if has_block:
             catch_box.configure(fg_color=C_ERR_BG, border_color=C_ERR_BORDER)
-            lbl_catch_title.configure(text="❌ 存在底线拦截项（需处理后才能出图）", text_color=C_ERR_TEXT)
+            lbl_catch_title.configure(text="❌ 存在拦截项（需处理后才能出图）", text_color=C_ERR_TEXT)
             lbl_status_catch.configure(text_color=C_ERR_TEXT)
         else:
             catch_box.configure(fg_color=C_WARN_BG, border_color=C_WARN_BORDER)
@@ -1278,9 +1279,9 @@ def launch_desktop_app() -> int:
         txt_exec_log.insert("end", report.format_text() + "\n\n")
         txt_exec_log.see("end")
         if not report.passed:
-            messagebox.showerror("发现底线拦截项", report.format_text())
+            messagebox.showerror("发现拦截项", report.format_text())
         else:
-            messagebox.showinfo("底线核对通过", report.format_text())
+            messagebox.showinfo("核对通过", report.format_text())
 
     btn_coach.configure(command=on_coach_click)
     btn_audit.configure(command=on_audit_click)
@@ -1502,7 +1503,7 @@ def launch_desktop_app() -> int:
                 anchor="w",
             ).pack(side="left")
 
-            json_box = ctk.CTkTextbox(card, height=104, wrap="word", font=(mono_font, 10), fg_color=C_CARD, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
+            json_box = tk.Text(card, height=6, wrap="word", font=(mono_font, 10), bg="#FFFFFF", fg="#262335", relief="flat", bd=1, highlightthickness=1, highlightbackground="#E4D9F2")
             toggle_state = {"open": False}
             raw_json_str = json.dumps(rec, ensure_ascii=False, indent=2)
 

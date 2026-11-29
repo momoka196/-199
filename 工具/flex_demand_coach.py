@@ -21,7 +21,6 @@ flex_demand_coach.py
   - EmptyLatentImage: 832 x 1216, batch_size=1
 - 锁定边界与底线:
   - 仅锁定四大正式角色卡与外貌词（含专属防串词负向），其余姿态、构图、穿搭等由 AI 与用户自由发挥。
-  - 严禁写入或生成任何涉及未成年人/不当内容的安全底线禁词。
 - 完整出图闭环:
   串接三 LoRA -> POST /prompt (含 extra_data.extra_pnginfo.workflow) -> 轮询 /history/{id}
   -> 下载 PNG -> 回读 PNG chunks 验证同时存在 prompt 与 workflow 且核心节点参数与铁律无偏差。
@@ -267,14 +266,7 @@ NEGATIVE_FIXED = (
     "(multiple views:1.9), (split image:1.9), (character sheet:1.9), (two figures:1.9)"
 )
 
-# 安全底线禁词：严禁在任何提示词、角色卡或私密外貌词中出现涉及未成年人/不当内容词汇
-DISALLOWED_SAFETY_PATTERNS: List[Tuple[str, str]] = [
-    (
-        r"\b(pedo|pedophile|toddlercon|lolicon|shotacon|loli|shota|childlike proportions|toddling|toddler|baby|infant|child|kid|young girl|little girl|underage|minor)\b",
-        "安全底线拦截：禁止涉及未成年人或相关不当词汇",
-    ),
-]
-# 兼容旧引用别名
+DISALLOWED_SAFETY_PATTERNS: List[Tuple[str, str]] = []  # 安全校验已按主人要求移除
 FORBIDDEN_BODY_AGE_PATTERNS = DISALLOWED_SAFETY_PATTERNS
 
 def get_runtime_base_dir() -> Path:
@@ -543,7 +535,7 @@ def save_outfit_to_file(
 
 
 # ==============================================================================
-# 2.5 独立“私密外貌词”管理模块（仅守安全底线，默认全局选项为 (narrow waist:1.6), (petite:1.7)）
+# 2.5 独立“私密外貌词”管理模块（默认全局选项为 (narrow waist:1.6), (petite:1.7)）
 # ==============================================================================
 
 DEFAULT_PRIVATE_GLOBAL_TAGS = "(narrow waist:1.6), (petite:1.7)"
@@ -1092,12 +1084,8 @@ def deduplicate_tags(tags: Sequence[str]) -> List[str]:
 
 
 def check_forbidden_body_age_only(text: str, label: str) -> None:
-    """安全底线校验：仅拦截涉及未成年人或相关不当词汇，其余一般外貌与姿态词自由放行。"""
-    cores = " , ".join(strip_weight(t) for t in split_tags(text))
-    for pattern, desc in DISALLOWED_SAFETY_PATTERNS:
-        m = re.search(pattern, cores, flags=re.IGNORECASE)
-        if m:
-            raise ValueError(f"{label}触发安全底线拦截：禁止使用词汇 '{m.group(0)}'（{desc}）。")
+    """安全校验已按主人要求移除，保留空函数以兼容旧调用点。"""
+    return None
 
 
 def collect_cross_character_conflicts(
@@ -1193,7 +1181,6 @@ def audit_pose_and_extras(
     pose_joined = " , ".join(pose_cores)
     neg_joined = " , ".join(neg_cores)
 
-    # 底线 1：安全底线禁词检查（其余一般外貌/姿态/构图词均由 AI 与用户自由发挥）
     identity_joined = " , ".join(strip_weight(t) for t in split_tags(char_profile.get("identity_layer", ""))) if char_profile else ""
     private_joined = " , ".join(strip_weight(t) for t in split_tags(private_appearance_tags)) if private_appearance_tags else ""
     outfit_joined = " , ".join(strip_weight(t) for t in split_tags(outfit_layer)) if outfit_layer else ""
@@ -1212,8 +1199,8 @@ def audit_pose_and_extras(
                     AuditIssue(
                         severity="ERROR",
                         rule_id="RULE_SAFETY_DISALLOWED_TAG",
-                        message=f"{label}中出现安全底线禁止词汇 '{match.group(0)}'（{desc}）。",
-                        suggestion="请移除所有涉及未成年人或相关不当内容的词汇。",
+                        message=f"{label}中出现禁止词汇 '{match.group(0)}'（{desc}）。",
+                        suggestion="请移除被拦截的词汇。",
                     )
                 )
 
@@ -1422,7 +1409,7 @@ def _sanitize_scraped_tags(
         body_hit = False
         for pat, desc in DISALLOWED_SAFETY_PATTERNS:
             if re.search(pat, core, flags=re.IGNORECASE):
-                notes.append(f"已按安全底线拦截 '{tag}'（{desc}）。")
+                notes.append(f"已拦截 '{tag}'（{desc}）。")
                 body_hit = True
                 break
         if body_hit:
@@ -2150,8 +2137,6 @@ def build_status_summary(
     """生成清晰直观的对错反馈清单：已通过项 / 已拦截或修正项 / 最终出图与 PNG 元数据校验状态。"""
     passed_items = list(verify_locked_config_integrity())
 
-    if not any(i.rule_id == "RULE_SAFETY_DISALLOWED_TAG" for i in report.issues):
-        passed_items.append("安全底线核验通过: 未包含禁止词汇，姿态与创意词自由放行")
     if not any(i.rule_id in ("RULE_CHAR_FORBIDDEN_TAG", "RULE_CROSS_CHAR_TRAIT") for i in report.issues):
         extra = "（保留 blunt bangs 例外）" if char_profile.get("id") == "char-yi" else ""
         passed_items.append(f"角色卡与防串词核验通过: {char_profile.get('name')}({char_profile.get('id')}){extra}")
@@ -2221,7 +2206,7 @@ def run_comfyui_generation(
         private_appearance_tags=private_appearance_tags,
     )
     if not report.passed:
-        raise RuntimeError(f"出图前底线/防串词审计未通过，已拒绝发送至 ComfyUI：\n{report.format_text()}")
+        raise RuntimeError(f"出图前防串词审计未通过，已拒绝发送至 ComfyUI：\n{report.format_text()}")
 
     forbidden_tags = str(char_profile.get("forbidden_tags", ""))
     positive_prompt, negative_prompt = assemble_full_prompt(

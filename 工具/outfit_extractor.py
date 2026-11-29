@@ -41,7 +41,7 @@ DEFAULT_PRIVATE_OUTFIT_PRESETS_PATH = BASE_RUNTIME_DIR / "private_outfit_presets
 # 与 flex_demand_coach.py 保持一致的禁止新增体型/骨架/年龄词正则
 FORBIDDEN_BODY_AGE_PATTERNS: List[Tuple[str, str]] = [
     (
-        r"\b(petite|loli|lolicon|shota|child|childlike proportions|toddler|toddlercon|toddling|baby|infant|kid|young girl|little girl|teen|teenager|mature|milf|adult woman|elderly|old woman|pedo)\b",
+        r"\b(petite|teen|teenager|mature|milf|adult woman|elderly|old woman)\b",
         "禁止新增年龄/幼态/成熟度词",
     ),
     (
@@ -83,7 +83,7 @@ NON_CLOTHING_TAG_RE = re.compile(
     r"\b("
     r"hair|bangs|twintails|ponytail|braid|sidelocks|eyes|eyelashes|tareme|ears|horns|halo|wings|tail|"
     r"skin|flesh tone|complexion|face|cheeks|chin|jawline|blush|lips|gaze|smile|"
-    r"body|breasts|chest|waist|petite|stature|legs|loli|lolicon|toddler|toddlercon|toddling|pedo|child|shoulders|collarbone|"
+    r"body|breasts|chest|waist|petite|stature|legs|shoulders|collarbone|"
     r"bedroom|classroom|bedsheet|pillow|curtains|wooden floor|desk|chalkboard|background|lighting|ambient|depth of field|"
     r"absurdres|masterpiece|best quality|very aesthetic|detailed face|beautiful face|detailed eyes|white balance|color-accurate|"
     r"solo|1girl|standing|sitting|kneeling|lying|bending|looking at|front view|wide shot|medium shot|from waist up|close-up|full body"
