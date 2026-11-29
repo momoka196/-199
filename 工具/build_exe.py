@@ -80,6 +80,8 @@ def build_pyinstaller_command(
         "flex_demand_coach",
         "--hidden-import",
         "PIL._tkinter_finder",
+        "--hidden-import",
+        "PIL.ImageTk",
         "--collect-all",
         "customtkinter",
         str(ENTRY_SCRIPT),

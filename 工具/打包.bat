@@ -38,8 +38,9 @@ if errorlevel 1 (
 
 echo.
 echo [3/3] 打包完成！
-echo 可执行文件位于: dist\DPCoachStudio.exe
-echo 注意：运行 .exe 后，记忆库 (flex_memory_bank.jsonl)、私密外貌词 (private_appearance.json)
-echo 与生成图片 (outputs\) 均直接保存在 DPCoachStudio.exe 同级目录，可随时拷贝迁移。
+echo 可执行文件位于: dist\DPCoachStudio\DPCoachStudio.exe
+echo 注意：请保留整个 dist\DPCoachStudio\ 文件夹一起移动或使用。
+echo 运行后，记忆库 (flex_memory_bank.jsonl)、私密外貌词 (private_appearance.json)
+echo 与生成图片 (outputs\) 均直接保存在 DPCoachStudio.exe 同级目录，互不覆盖。
 echo.
 pause

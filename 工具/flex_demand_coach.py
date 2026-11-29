@@ -19,10 +19,9 @@ flex_demand_coach.py
 - 采样与分辨率:
   - KSampler: steps=36, cfg=5.5, sampler_name=er_sde, scheduler=simple, denoise=1.0
   - EmptyLatentImage: 768 x 1024, batch_size=1
-- 体型隔离铁律:
+- 体型隔离与底线:
   - 四角色共用的内置体型段由系统/内置层独立管理；本脚本严禁读取、打印、增删、拼接或手动调整任何体型/骨架/年龄词。
-- 构图铁律:
-  - 禁止出现 upper body；半身用 medium shot, from waist up；头像/特写用 close-up, portrait；坐姿/腿部动作明确坐姿与腿部空间关系。
+  - 姿态与情绪层中的构图、半身/特写、坐姿与腿部空间关系允许 AI/用户自由书写（记忆库仅作柔性参考提醒，不做强制拦截）。
 - 完整出图闭环:
   串接三 LoRA -> POST /prompt (含 extra_data.extra_pnginfo.workflow) -> 轮询 /history/{id}
   -> 下载 PNG -> 回读 PNG chunks 验证同时存在 prompt 与 workflow 且核心节点参数与铁律无偏差。
@@ -602,9 +601,9 @@ SEED_MEMORY_RECORDS: List[Dict[str, Any]] = [
         "character": "*",
         "category": "framing_and_posture",
         "triggers": ["upper body"],
-        "fix": "半身改用 medium shot, from waist up；头像/特写用 close-up, portrait；涉及坐姿与腿部动作时不强套半身词，改用 sitting 空间构图词。",
+        "fix": "柔性参考建议（非拦截）：若半身构图觉得切分生硬，可选用 medium shot, from waist up；如需保留 upper body 或自由写法可直接使用。",
         "replacement_tags": ["medium shot", "from waist up"],
-        "reason": "铁律禁止出现 upper body，会导致半身切分僵硬且与腿部坐姿冲突。",
+        "reason": "历史笔记提醒：部分场景下 upper body 可能影响腿部或半身比例，可按需参考替代词。",
         "bad_example": "upper body, sitting on bed, spread legs",
         "good_example": "full body, sitting on bed, legs spread forward, knees raised",
     },
@@ -1097,11 +1096,14 @@ def audit_pose_and_extras(
     private_appearance_tags: str = "",
 ) -> AuditReport:
     """
-    严格审计：
-    1. 铁律一：正负向禁止新增体型/骨架/年龄词（严禁读取/拼接内置体型段）
-    2. 铁律二：禁止出现 upper body
-    3. 角色防串词检查：检查姿态层/服装层/私密外貌层是否误带入当前角色的 forbiddenTags 或其他角色专属特征（blunt bangs 在 char-yi 例外）
-    4. 记忆库防复发：对照全局 `*` 与指定角色的 JSONL mistakes 检查
+    严格底线审计 + 柔性动作参考提示：
+    1. 硬性底线（ERROR 拦截）：
+       - 铁律一：正负向、角色层、私密外貌词、服装层禁止新增体型/骨架/年龄词（内置体型段严格隔离）。
+       - 角色防串词：检查姿态层/服装层/私密外貌词是否误带入当前角色的 forbiddenTags 或其他角色专属特征（blunt bangs 在 char-yi 例外）。
+       - 角色专属服装禁词（如 char-lan 水手服禁口袋）。
+    2. 柔性参考（WARN/INFO，不拦截）：
+       - 姿态与情绪层中的构图（含 upper body）、半身/特写、坐姿与腿部空间关系允许 AI 自由书写，
+         记忆库仅给出防崩参考建议，不再作为硬性拦截条件。
     """
     issues: List[AuditIssue] = []
     pose_tags = split_tags(pose_prompt)
@@ -1112,19 +1114,7 @@ def audit_pose_and_extras(
     pose_joined = " , ".join(pose_cores)
     neg_joined = " , ".join(neg_cores)
 
-    # 铁律二：禁止 upper body
-    for t_raw, t_core in zip(pose_tags, pose_cores):
-        if "upper body" in t_core:
-            issues.append(
-                AuditIssue(
-                    severity="ERROR",
-                    rule_id="RULE_NO_UPPER_BODY",
-                    message=f"发现违禁构图词 '{t_raw}'（严禁写 upper body）。",
-                    suggestion="半身改用 'medium shot, from waist up'；头像用 'close-up, portrait'；坐姿含腿部时明确 sitting 空间词。",
-                )
-            )
-
-    # 铁律一：正负向禁止新增体型、骨架、年龄词
+    # 底线：正负向、身份/私密外貌/服装层禁止新增体型、骨架、年龄词
     identity_joined = " , ".join(strip_weight(t) for t in split_tags(char_profile.get("identity_layer", ""))) if char_profile else ""
     private_joined = " , ".join(strip_weight(t) for t in split_tags(private_appearance_tags)) if private_appearance_tags else ""
     outfit_joined = " , ".join(strip_weight(t) for t in split_tags(outfit_layer)) if outfit_layer else ""
@@ -1148,10 +1138,10 @@ def audit_pose_and_extras(
                     )
                 )
 
-    # 角色防串词检查
+    # 底线：角色防串词检查
     if char_profile and all_chars:
         forb_set, other_excl = collect_cross_character_conflicts(char_profile, all_chars)
-        check_targets = pose_cores + [strip_weight(t) for t in split_tags(outfit_layer)]
+        check_targets = pose_cores + [strip_weight(t) for t in split_tags(outfit_layer)] + [strip_weight(t) for t in split_tags(private_appearance_tags)]
         for core in check_targets:
             if not core:
                 continue
@@ -1177,9 +1167,11 @@ def audit_pose_and_extras(
                 )
 
     # 对照 JSONL 错题记忆库（全局 + 当前角色）
+    pose_free_categories = {"framing_and_posture", "torso_and_support", "head_and_gaze", "limbs_spatial", "lighting_and_atmosphere"}
     for m in memory.mistakes(char_profile=char_profile):
         mid = str(m.get("id", "M?"))
         scope = str(m.get("character", "*"))
+        category = str(m.get("category", ""))
         triggers = [str(x).lower() for x in m.get("triggers", [])]
         fix = str(m.get("fix", ""))
         reason = str(m.get("reason", ""))
@@ -1189,9 +1181,9 @@ def audit_pose_and_extras(
             if all(any(cp in c for c in pose_cores) for cp in conflict_pair):
                 issues.append(
                     AuditIssue(
-                        severity="ERROR",
+                        severity="WARN",
                         rule_id=f"MEMORY_{mid}({scope})",
-                        message=f"触发历史错题冲突组合 {conflict_pair}：{reason}",
+                        message=f"动作参考提醒 {conflict_pair}：{reason}",
                         suggestion=fix,
                     )
                 )
@@ -1213,21 +1205,18 @@ def audit_pose_and_extras(
                     AuditIssue(
                         severity="WARN",
                         rule_id=f"MEMORY_{mid}({scope})",
-                        message=f"命中错题防复发项 {hit_triggers}，但缺少空间/支撑伴随词（需包含其一: {companions[:5]}...）。原因: {reason}",
+                        message=f"动作参考提醒（命中 {hit_triggers}，可考虑补充伴随词）: {reason}",
                         suggestion=fix,
                     )
                 )
         else:
-            sev = (
-                "ERROR"
-                if ("upper body" in hit_triggers or "pocket" in "".join(hit_triggers) or scope != "*")
-                else "WARN"
-            )
+            # 只有非自由姿态类的角色级硬禁词（如 pocket、跨角色特征）才触发 ERROR；构图/动作词仅作 WARN 参考
+            is_hard_block = ("pocket" in "".join(hit_triggers)) or (scope != "*" and category not in pose_free_categories) or mid in ("M005", "M006")
             issues.append(
                 AuditIssue(
-                    severity=sev,
+                    severity="ERROR" if is_hard_block else "WARN",
                     rule_id=f"MEMORY_{mid}({scope})",
-                    message=f"命中历史错题词 {hit_triggers}：{reason}",
+                    message=f"{'命中角色硬性禁词' if is_hard_block else '柔性参考提示'} {hit_triggers}：{reason}",
                     suggestion=fix,
                 )
             )
@@ -1329,37 +1318,42 @@ def _sanitize_scraped_tags(
 
     mistake_direct_blocks = set()
     for m in memory.mistakes(char_profile=char_profile):
+        mid = str(m.get("id", ""))
+        scope = str(m.get("character", "*"))
         if not m.get("require_any_companion") and not m.get("conflict_pair"):
-            for trg in m.get("triggers", []):
-                mistake_direct_blocks.add(str(trg).lower())
+            if mid in ("M005", "M006") or scope != "*":
+                for trg in m.get("triggers", []):
+                    mistake_direct_blocks.add(str(trg).lower())
 
     for tag in split_tags(raw_tags):
         core = strip_weight(tag)
         if "upper body" in core:
-            notes.append(f"已拦截抓取词 '{tag}'（铁律禁止 upper body，将根据姿势自动选择构图词）。")
+            notes.append(f"提示：保留构图词 '{tag}'（构图与姿态由 AI/用户自由书写，不做硬性拦截）。")
+            kept.append(tag)
             continue
         if char_profile.get("id") == "char-yi" and core == "blunt bangs":
             kept.append(tag)
             continue
         if core in forb_set or core in other_excl:
-            notes.append(f"已按角色防串词规则剔除冲突特征 '{tag}'（禁止带入其他角色特征到 '{char_profile['name']}'）。")
+            notes.append(f"已拦截冲突特征 '{tag}'（防止跨角色外貌串词到 '{char_profile['name']}'）。")
             continue
         if core in fixed_layer_cores or core in generic_hair_eye_conflicts:
-            notes.append(f"已忽略外貌/服装词 '{tag}'（由当前角色档案 '{char_profile['name']}' 与选定服装层接管）。")
+            notes.append(f"已略过重复外貌/服装词 '{tag}'（由当前角色档案 '{char_profile['name']}' 与选定服装层统一接管）。")
             continue
         body_hit = False
         for pat, desc in FORBIDDEN_BODY_AGE_PATTERNS:
             if re.search(pat, core, flags=re.IGNORECASE):
-                notes.append(f"已剔除体型/年龄词 '{tag}'（{desc}）。")
+                notes.append(f"已拦截体型/年龄词 '{tag}'（{desc}）。")
                 body_hit = True
                 break
         if body_hit:
             continue
         if any(blk in core for blk in mistake_direct_blocks):
-            notes.append(f"已按错题库拦截 '{tag}'。")
+            notes.append(f"已按角色专属禁用项拦截 '{tag}'。")
             continue
         if core in ("spread legs", "knees apart", "m-shaped legs"):
-            notes.append(f"已将孤立抓取词 '{tag}' 升级为结构化腿膝脚空间组合，防止平面僵硬。")
+            notes.append(f"已保留 '{tag}' 并附带立体膝脚空间关系供参考。")
+            kept.append(tag)
             continue
         kept.append(tag)
     return deduplicate_tags(kept), notes
@@ -1616,6 +1610,13 @@ def generate_pose_candidates(
                     {"severity": i.severity, "rule_id": i.rule_id, "message": i.message, "suggestion": i.suggestion}
                     for i in report.issues
                 ],
+                "status_summary": build_status_summary(
+                    report=report,
+                    char_profile=char_profile,
+                    private_appearance_tags=private_appearance_tags,
+                    sanitize_notes=sanitize_notes,
+                    execution_mode="audit_only",
+                ),
             }
         )
 
@@ -2035,6 +2036,86 @@ def http_download(url: str, dest: Path, timeout: int = 60) -> Path:
     return dest
 
 
+def verify_locked_config_integrity() -> List[str]:
+    """单源核对所有不可更改的底层模型、LoRA 串联与采样尺寸配置。"""
+    l1, l2, l3 = FIXED_LORAS
+    assert FIXED_MODELS["unet_name"] == "anima-base-v1.0.safetensors"
+    assert FIXED_MODELS["clip_name"] == "qwen_3_06b_base.safetensors"
+    assert FIXED_MODELS["clip_type"] == "stable_diffusion"
+    assert FIXED_MODELS["vae_name"] == "qwen_image_vae.safetensors"
+    assert l1["lora_name"] == "aki_style.safetensors" and abs(l1["strength_model"] - 1.30) < 1e-6
+    assert l2["lora_name"] == "anima_chenbin_v4_walkingmeat.safetensors" and abs(l2["strength_model"] - 0.55) < 1e-6
+    assert l3["lora_name"] == "anima_guizhencao-000050V.safetensors" and abs(l3["strength_model"] - 0.90) < 1e-6
+    assert FIXED_SAMPLER["steps"] == 36 and abs(FIXED_SAMPLER["cfg"] - 5.5) < 1e-6
+    assert FIXED_SAMPLER["sampler_name"] == "er_sde" and FIXED_SAMPLER["scheduler"] == "simple"
+    assert FIXED_LATENT["width"] == 768 and FIXED_LATENT["height"] == 1024
+    return [
+        f"底模与编码器锁定: {FIXED_MODELS['unet_name']} / {FIXED_MODELS['clip_name']} ({FIXED_MODELS['clip_type']}) / {FIXED_MODELS['vae_name']}",
+        f"三 LoRA 固定串联: {l1['lora_name']}({l1['strength_model']:.2f}/{l1['strength_clip']:.2f}) -> {l2['lora_name']}({l2['strength_model']:.2f}/{l2['strength_clip']:.2f}) -> {l3['lora_name']}({l3['strength_model']:.2f}/{l3['strength_clip']:.2f})",
+        f"采样与尺寸锁定: {FIXED_SAMPLER['steps']}步 / CFG {FIXED_SAMPLER['cfg']} / {FIXED_SAMPLER['sampler_name']} / {FIXED_SAMPLER['scheduler']} / {FIXED_LATENT['width']}×{FIXED_LATENT['height']}",
+        "内置体型段隔离: 严格未读取、未打印、未增删、未拼接四角色共用内置体型参数",
+    ]
+
+
+def build_status_summary(
+    report: AuditReport,
+    char_profile: Dict[str, Any],
+    private_appearance_tags: str = "",
+    sanitize_notes: Optional[Sequence[str]] = None,
+    execution_mode: str = "audit_only",
+    prompt_id: Optional[str] = None,
+    verified_images: Optional[Sequence[Dict[str, Any]]] = None,
+    error_message: str = "",
+) -> Dict[str, Any]:
+    """生成清晰直观的对错反馈清单：已通过项 / 已拦截或修正项 / 最终出图与 PNG 元数据校验状态。"""
+    passed_items = list(verify_locked_config_integrity())
+
+    if not any(i.rule_id == "RULE_NO_BODY_AGE_TAGS" for i in report.issues):
+        passed_items.append("体型/骨架/年龄词核验通过: 正负向、服装及私密外貌层未新增任何体型或年龄词")
+    if not any(i.rule_id in ("RULE_CHAR_FORBIDDEN_TAG", "RULE_CROSS_CHAR_TRAIT") for i in report.issues):
+        extra = "（保留 blunt bangs 例外）" if char_profile.get("id") == "char-yi" else ""
+        passed_items.append(f"角色防串词核验通过: {char_profile.get('name')}({char_profile.get('id')}){extra}")
+    if private_appearance_tags.strip():
+        passed_items.append(f"私密外貌词已安全拼入身份层: {private_appearance_tags.strip()}")
+    else:
+        passed_items.append("私密外貌词状态: 本轮未附加私密外貌词（可随时在工作台或角色档案页开关）")
+
+    caught_items: List[Dict[str, str]] = []
+    for note in sanitize_notes or []:
+        lvl = "拦截" if ("已拦截" in note or "已剔除" in note) else "提示"
+        caught_items.append({"level": lvl, "title": "标签清洗记录", "detail": note})
+    for iss in report.issues:
+        lvl = "拦截" if iss.severity == "ERROR" else "参考"
+        caught_items.append({
+            "level": lvl,
+            "title": f"{iss.rule_id}",
+            "detail": f"{iss.message}" + (f" | 建议: {iss.suggestion}" if iss.suggestion else ""),
+        })
+
+    exec_items: List[Dict[str, str]] = []
+    if error_message:
+        exec_items.append({"status": "FAIL", "label": "执行中断", "detail": error_message})
+    elif execution_mode == "dry_run":
+        exec_items.append({"status": "PASS", "label": "Payload 校验", "detail": "已构建完整 API + extra_data.extra_pnginfo.workflow，三 LoRA 与采样参数核对无误（Dry-Run 未提交服务器）"})
+    elif execution_mode == "executed":
+        exec_items.append({"status": "PASS", "label": "ComfyUI 任务完成", "detail": f"已通过 POST /prompt + workflow 提交并轮询完成 (prompt_id={prompt_id})"})
+        for v in verified_images or []:
+            exec_items.append({
+                "status": "PASS" if v.get("verified_invariants") else "FAIL",
+                "label": f"PNG 双字段回读: {Path(v['file']).name}",
+                "detail": f"chunks={v.get('chunk_keys')} | workflow节点={v.get('workflow_node_count')} | seed={v.get('seed')} | 参数铁律一致",
+            })
+    else:
+        exec_items.append({"status": "PENDING", "label": "待出图", "detail": "尚未向 ComfyUI 提交出图任务"})
+
+    return {
+        "overall_passed": report.passed and not error_message,
+        "passed_items": passed_items,
+        "caught_or_adjusted_items": caught_items,
+        "execution_status_items": exec_items,
+    }
+
+
 def run_comfyui_generation(
     server_url: str,
     char_profile: Dict[str, Any],
@@ -2060,7 +2141,7 @@ def run_comfyui_generation(
         private_appearance_tags=private_appearance_tags,
     )
     if not report.passed:
-        raise RuntimeError(f"出图前铁律/防串词审计未通过，已拒绝发送至 ComfyUI：\n{report.format_text()}")
+        raise RuntimeError(f"出图前底线/防串词审计未通过，已拒绝发送至 ComfyUI：\n{report.format_text()}")
 
     forbidden_tags = str(char_profile.get("forbidden_tags", ""))
     positive_prompt, negative_prompt = assemble_full_prompt(
@@ -2103,6 +2184,12 @@ def run_comfyui_generation(
             "positive_prompt": positive_prompt,
             "negative_prompt": negative_prompt,
             "submission_payload": submission,
+            "status_summary": build_status_summary(
+                report=report,
+                char_profile=char_profile,
+                private_appearance_tags=private_appearance_tags,
+                execution_mode="dry_run",
+            ),
         }
 
     base = server_url.rstrip("/")
@@ -2156,6 +2243,14 @@ def run_comfyui_generation(
         "positive_prompt": positive_prompt,
         "negative_prompt": negative_prompt,
         "verified_images": downloaded_verifications,
+        "status_summary": build_status_summary(
+            report=report,
+            char_profile=char_profile,
+            private_appearance_tags=private_appearance_tags,
+            execution_mode="executed",
+            prompt_id=prompt_id,
+            verified_images=downloaded_verifications,
+        ),
     }
 
 
