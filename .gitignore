@@ -5,3 +5,14 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local user data & build outputs (keep out of GitHub)
+工具/flex_memory_bank.jsonl
+工具/private_appearance.json
+工具/character_profiles.json
+工具/studio_localstorage.json
+工具/outputs/
+工具/__pycache__/
+dist/
+build/
+*.spec

@@ -281,9 +281,19 @@ FORBIDDEN_BODY_AGE_PATTERNS: List[Tuple[str, str]] = [
     ),
 ]
 
-DEFAULT_MEMORY_PATH = Path(__file__).resolve().parent / "flex_memory_bank.jsonl"
-DEFAULT_PROFILES_PATH = Path(__file__).resolve().parent / "character_profiles.json"
-DEFAULT_LOCALSTORAGE_PATH = Path(__file__).resolve().parent / "studio_localstorage.json"
+def get_runtime_base_dir() -> Path:
+    """兼容 PyInstaller 打包后的 .exe 运行路径与源码直接运行路径。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+BASE_RUNTIME_DIR = get_runtime_base_dir()
+DEFAULT_MEMORY_PATH = BASE_RUNTIME_DIR / "flex_memory_bank.jsonl"
+DEFAULT_PROFILES_PATH = BASE_RUNTIME_DIR / "character_profiles.json"
+DEFAULT_LOCALSTORAGE_PATH = BASE_RUNTIME_DIR / "studio_localstorage.json"
+DEFAULT_PRIVATE_APPEARANCE_PATH = BASE_RUNTIME_DIR / "private_appearance.json"
+DEFAULT_OUTPUT_DIR = BASE_RUNTIME_DIR / "outputs"
 
 
 # ==============================================================================
@@ -478,6 +488,107 @@ def save_outfit_to_file(
     profiles_file.parent.mkdir(parents=True, exist_ok=True)
     profiles_file.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return profiles_file
+
+
+# ==============================================================================
+# 2.5 独立“私密外貌词”管理模块（与严格隔离的内置体型段完全分离）
+# ==============================================================================
+
+DEFAULT_PRIVATE_APPEARANCE_SEED: Dict[str, Dict[str, Any]] = {
+    "*": {
+        "enabled": False,
+        "tags": "",
+        "note": "全局补充私密外貌词（可选，启用后会追加到所有角色的身份外貌层末尾）",
+    },
+    "char-lan": {
+        "enabled": True,
+        "tags": "",
+        "note": "角色 蓝 (char-lan) 的专属私密外貌词（如特定肤质/妆容/瞳孔高光/小特征，严禁写体型/骨架/年龄词）",
+    },
+    "char-yi": {
+        "enabled": True,
+        "tags": "",
+        "note": "角色 伊 (char-yi) 的专属私密外貌词（启用时拼入身份层）",
+    },
+    "char-mari": {
+        "enabled": True,
+        "tags": "",
+        "note": "角色 Mari (char-mari) 的专属私密外貌词（启用时拼入身份层）",
+    },
+    "char-hoshino": {
+        "enabled": True,
+        "tags": "",
+        "note": "角色 Hoshino (char-hoshino) 的专属私密外貌词（启用时拼入身份层）",
+    },
+}
+
+
+class PrivateAppearanceStore:
+    """
+    独立私密外貌词管理（private_appearance.json）：
+    - 支持按角色（及全局 `*`）查看、编辑、开关启用。
+    - 与系统内置体型段严格隔离：禁止在本模块中写入任何体型、骨架、年龄词。
+    """
+
+    def __init__(self, path: Path = DEFAULT_PRIVATE_APPEARANCE_PATH, auto_seed: bool = True):
+        self.path = Path(path)
+        self.entries: Dict[str, Dict[str, Any]] = {}
+        if auto_seed and not self.path.exists():
+            self.entries = {k: dict(v) for k, v in DEFAULT_PRIVATE_APPEARANCE_SEED.items()}
+            self.save()
+        else:
+            self.load()
+
+    def load(self) -> None:
+        if not self.path.exists():
+            self.entries = {k: dict(v) for k, v in DEFAULT_PRIVATE_APPEARANCE_SEED.items()}
+            return
+        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"私密外貌词配置格式异常: {self.path}")
+        merged = {k: dict(v) for k, v in DEFAULT_PRIVATE_APPEARANCE_SEED.items()}
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                merged[str(k)] = {
+                    "enabled": bool(v.get("enabled", True)),
+                    "tags": str(v.get("tags", "")).strip(),
+                    "note": str(v.get("note", "")).strip(),
+                    "updated_at": str(v.get("updated_at", "")),
+                }
+        self.entries = merged
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def get_entry(self, scope_key: str) -> Dict[str, Any]:
+        if scope_key not in self.entries:
+            return {"enabled": True, "tags": "", "note": f"角色 {scope_key} 的私密外貌词"}
+        return dict(self.entries[scope_key])
+
+    def update_entry(self, scope_key: str, enabled: bool, tags: str, note: str = "") -> Dict[str, Any]:
+        clean_tags = tags.strip()
+        if clean_tags:
+            check_forbidden_body_age_only(clean_tags, f"私密外貌词({scope_key})")
+        item = {
+            "enabled": bool(enabled),
+            "tags": clean_tags,
+            "note": note.strip(),
+            "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
+        }
+        self.entries[scope_key] = item
+        self.save()
+        return dict(item)
+
+    def get_effective_tags(self, char_id: str) -> str:
+        tags: List[str] = []
+        g = self.entries.get("*")
+        if g and g.get("enabled") and str(g.get("tags", "")).strip():
+            tags.extend(split_tags(str(g["tags"])))
+        c = self.entries.get(char_id)
+        if c and c.get("enabled") and str(c.get("tags", "")).strip():
+            tags.extend(split_tags(str(c["tags"])))
+        return ", ".join(deduplicate_tags(tags))
 
 
 # ==============================================================================
@@ -983,12 +1094,13 @@ def audit_pose_and_extras(
     all_chars: Optional[Dict[str, Dict[str, Any]]] = None,
     outfit_layer: str = "",
     extra_negative: str = "",
+    private_appearance_tags: str = "",
 ) -> AuditReport:
     """
     严格审计：
     1. 铁律一：正负向禁止新增体型/骨架/年龄词（严禁读取/拼接内置体型段）
     2. 铁律二：禁止出现 upper body
-    3. 角色防串词检查：检查姿态层/服装层是否误带入当前角色的 forbiddenTags 或其他角色专属特征（blunt bangs 在 char-yi 例外）
+    3. 角色防串词检查：检查姿态层/服装层/私密外貌层是否误带入当前角色的 forbiddenTags 或其他角色专属特征（blunt bangs 在 char-yi 例外）
     4. 记忆库防复发：对照全局 `*` 与指定角色的 JSONL mistakes 检查
     """
     issues: List[AuditIssue] = []
@@ -1014,9 +1126,11 @@ def audit_pose_and_extras(
 
     # 铁律一：正负向禁止新增体型、骨架、年龄词
     identity_joined = " , ".join(strip_weight(t) for t in split_tags(char_profile.get("identity_layer", ""))) if char_profile else ""
+    private_joined = " , ".join(strip_weight(t) for t in split_tags(private_appearance_tags)) if private_appearance_tags else ""
     outfit_joined = " , ".join(strip_weight(t) for t in split_tags(outfit_layer)) if outfit_layer else ""
     for label, text in [
         ("角色身份层", identity_joined),
+        ("私密外貌词", private_joined),
         ("服装层", outfit_joined),
         ("正向姿态层", pose_joined),
         ("额外负向词", neg_joined),
@@ -1127,16 +1241,20 @@ def assemble_full_prompt(
     outfit_layer: str,
     pose_layer: str,
     forbidden_tags: str = "",
+    private_appearance_tags: str = "",
 ) -> Tuple[str, str]:
     """
-    严格按四层结构组装正向提示词，并自动把当前角色的专属 forbiddenTags 合并进固定负向。
+    严格按四层结构组装正向提示词（身份层可按需附加当前启用的私密外貌词），
+    并自动把当前角色的专属 forbiddenTags 合并进固定负向。
     严禁读取或拼接任何内置体型段。
     """
+    identity_parts = split_tags(identity_layer) + split_tags(private_appearance_tags)
+    identity_clean = ", ".join(deduplicate_tags(identity_parts))
     pose_clean = ", ".join(deduplicate_tags(split_tags(pose_layer)))
     positive = ", ".join(
         [
             QUALITY_PREFIX,
-            identity_layer.strip(),
+            identity_clean,
             outfit_layer.strip(),
             pose_clean,
         ]
@@ -1274,6 +1392,7 @@ def generate_pose_candidates(
     outfit_layer: str,
     framing_mode: str = "auto",
     count: int = 4,
+    private_appearance_tags: str = "",
 ) -> Dict[str, Any]:
     cleaned_external, sanitize_notes = _sanitize_scraped_tags(
         scraped_tags, memory, char_profile, all_chars, outfit_layer
@@ -1474,12 +1593,14 @@ def generate_pose_candidates(
             char_profile=char_profile,
             all_chars=all_chars,
             outfit_layer=outfit_layer,
+            private_appearance_tags=private_appearance_tags,
         )
         full_pos, full_neg = assemble_full_prompt(
             identity_layer=char_profile["identity_layer"],
             outfit_layer=outfit_layer,
             pose_layer=pose_layer,
             forbidden_tags=forbidden_tags,
+            private_appearance_tags=private_appearance_tags,
         )
         candidates.append(
             {
@@ -1928,6 +2049,7 @@ def run_comfyui_generation(
     poll_interval: float = 1.5,
     timeout_sec: int = 600,
     dry_run: bool = False,
+    private_appearance_tags: str = "",
 ) -> Dict[str, Any]:
     report = audit_pose_and_extras(
         pose_layer,
@@ -1935,6 +2057,7 @@ def run_comfyui_generation(
         char_profile=char_profile,
         all_chars=all_chars,
         outfit_layer=outfit_layer,
+        private_appearance_tags=private_appearance_tags,
     )
     if not report.passed:
         raise RuntimeError(f"出图前铁律/防串词审计未通过，已拒绝发送至 ComfyUI：\n{report.format_text()}")
@@ -1945,6 +2068,7 @@ def run_comfyui_generation(
         outfit_layer=outfit_layer,
         pose_layer=pose_layer,
         forbidden_tags=forbidden_tags,
+        private_appearance_tags=private_appearance_tags,
     )
     file_prefix = prefix or f"flex_{char_profile['id']}_{outfit_id}"
     api_prompt, workflow, actual_seed = build_comfyui_payload(
@@ -2060,6 +2184,17 @@ def build_cli() -> argparse.ArgumentParser:
         default=None,
         help=f"页面 localStorage 导出的 JSON 文件路径或 JSON 字符串（默认检测: {DEFAULT_LOCALSTORAGE_PATH}）",
     )
+    parser.add_argument(
+        "--private-file",
+        type=Path,
+        default=DEFAULT_PRIVATE_APPEARANCE_PATH,
+        help=f"独立私密外貌词 JSON 路径（默认: {DEFAULT_PRIVATE_APPEARANCE_PATH}）",
+    )
+    parser.add_argument(
+        "--no-private",
+        action="store_true",
+        help="本次运行临时关闭私密外貌词拼接",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_coach = sub.add_parser("coach", help="按五维度灵活拆解需求与抓取 Tag，输出多组差异化候选")
@@ -2131,12 +2266,19 @@ def build_cli() -> argparse.ArgumentParser:
     p_gen.add_argument("--candidate", type=int, default=1, help="配合 --demand 选用第几组候选（默认 1）")
     p_gen.add_argument("--server", default="http://127.0.0.1:8188", help="ComfyUI 服务地址")
     p_gen.add_argument("--seed", type=int, default=None, help="随机种子（不传则随机）")
-    p_gen.add_argument("--output-dir", type=Path, default=Path("./outputs"), help="图片下载目录")
+    p_gen.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR, help=f"图片下载目录（默认: {DEFAULT_OUTPUT_DIR}）")
     p_gen.add_argument("--prefix", default=None, help="SaveImage 文件名前缀")
     p_gen.add_argument("--dry-run", action="store_true", help="仅打印完整 API + workflow 请求体，不实际提交 ComfyUI")
 
     p_ver = sub.add_parser("verify-png", help="回读本地 PNG chunk 验证 prompt 与 workflow 元数据")
     p_ver.add_argument("png_path", type=Path, help="本地 PNG 文件路径")
+
+    sub.add_parser("list-private", help="查看各角色独立私密外貌词配置")
+    p_sp = sub.add_parser("set-private", help="设置或开关指定角色/全局私密外貌词")
+    p_sp.add_argument("--scope", default="char-lan", help="作用域：'*' 全局或角色 ID（如 char-lan）")
+    p_sp.add_argument("--tags", required=True, help="私密外貌词（英文逗号分隔，禁止体型/骨架/年龄词）")
+    p_sp.add_argument("--enable", choices=["true", "false"], default="true", help="是否启用")
+    p_sp.add_argument("--note", default="", help="备注")
 
     return parser
 
@@ -2146,6 +2288,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     memory = MemoryBank(args.memory)
     chars, outfits = load_merged_profiles(args.profiles, args.localstorage_json)
+    private_store = PrivateAppearanceStore(args.private_file)
 
     if args.command == "list-characters":
         print("=== 可用角色档案 (CHARACTER_PROFILES) ===")
@@ -2184,9 +2327,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"已保存服装预设 '{args.id}' ({args.name}) 到 {path}")
         return 0
 
+    if args.command == "list-private":
+        print(f"=== 独立私密外貌词配置 ({private_store.path}) ===")
+        for scope_k, entry in private_store.entries.items():
+            print(f"- {scope_k} | 启用={entry.get('enabled')} | tags={entry.get('tags')!r} | 备注={entry.get('note', '')}")
+        return 0
+
+    if args.command == "set-private":
+        saved = private_store.update_entry(
+            scope_key=args.scope,
+            enabled=(args.enable == "true"),
+            tags=args.tags,
+            note=args.note,
+        )
+        print(f"已更新私密外貌词 [{args.scope}]: {saved}")
+        return 0
+
     if args.command == "coach":
         char_prof = resolve_character_profile(args.character, chars)
         outfit_id, outfit_layer = resolve_outfit_layer(char_prof, outfits, args.outfit, args.custom_outfit)
+        priv_tags = "" if args.no_private else private_store.get_effective_tags(char_prof["id"])
         res = generate_pose_candidates(
             demand=args.demand,
             scraped_tags=args.tags,
@@ -2197,12 +2357,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             outfit_layer=outfit_layer,
             framing_mode=args.framing,
             count=args.count,
+            private_appearance_tags=priv_tags,
         )
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
         print(f"=== 需求拆解 | 角色: {char_prof['name']}({char_prof['id']}) [来源:{char_prof.get('source', 'builtin')}] | 服装: {outfit_id} ===")
+        if priv_tags:
+            print(f"已启用私密外貌词: {priv_tags}")
         print(f"需求: {res['demand']}")
         print(f"自动并入专属负向: {res['character']['forbidden_tags']}")
         if res["sanitize_notes"]:
@@ -2229,6 +2392,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "audit":
         char_prof = resolve_character_profile(args.character, chars)
         _oid, outfit_layer = resolve_outfit_layer(char_prof, outfits, args.outfit, args.custom_outfit)
+        priv_tags = "" if args.no_private else private_store.get_effective_tags(char_prof["id"])
         report = audit_pose_and_extras(
             args.pose,
             memory,
@@ -2236,6 +2400,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             all_chars=chars,
             outfit_layer=outfit_layer,
             extra_negative=args.extra_neg,
+            private_appearance_tags=priv_tags,
         )
         print(f"[审计目标角色: {char_prof['name']}({char_prof['id']})]")
         print(report.format_text())
@@ -2297,6 +2462,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "generate":
         char_prof = resolve_character_profile(args.character, chars)
         outfit_id, outfit_layer = resolve_outfit_layer(char_prof, outfits, args.outfit, args.custom_outfit)
+        priv_tags = "" if args.no_private else private_store.get_effective_tags(char_prof["id"])
         pose_layer = args.pose.strip()
         if not pose_layer:
             if not args.demand.strip():
@@ -2310,6 +2476,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 outfit_name=outfit_id,
                 outfit_layer=outfit_layer,
                 count=max(1, args.candidate),
+                private_appearance_tags=priv_tags,
             )
             chosen = coached["candidates"][args.candidate - 1]
             pose_layer = chosen["pose_layer"]
@@ -2331,6 +2498,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 seed=args.seed,
                 prefix=args.prefix,
                 dry_run=args.dry_run,
+                private_appearance_tags=priv_tags,
             )
         except (RuntimeError, TimeoutError, ValueError, urllib.error.URLError) as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)

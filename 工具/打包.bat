@@ -1,0 +1,43 @@
+@echo off
+chcp 65001 >nul
+setlocal
+
+echo ============================================================
+echo   DP Coach Studio - 一键安装依赖并打包独立 .exe
+echo ============================================================
+echo.
+
+cd /d "%~dp0.."
+
+where python >nul 2>nul
+if errorlevel 1 (
+    echo [错误] 未检测到 Python，请先安装 Python 3.10+ 并勾选 Add Python to PATH。
+    pause
+    exit /b 1
+)
+
+echo [1/3] 安装/更新桌面端与打包依赖 (customtkinter, pillow, pyinstaller)...
+python -m pip install --upgrade pip
+python -m pip install --upgrade customtkinter pillow pyinstaller
+if errorlevel 1 (
+    echo [错误] 依赖安装失败，请检查网络或 pip 源配置。
+    pause
+    exit /b 1
+)
+
+echo.
+echo [2/3] 开始使用 PyInstaller 打包 DPCoachStudio.exe ...
+python 工具\build_exe.py --onefile
+if errorlevel 1 (
+    echo [错误] 打包失败，请查看上方报错信息。
+    pause
+    exit /b 1
+)
+
+echo.
+echo [3/3] 打包完成！
+echo 可执行文件位于: dist\DPCoachStudio.exe
+echo 注意：运行 .exe 后，记忆库 (flex_memory_bank.jsonl)、私密外貌词 (private_appearance.json)
+echo 与生成图片 (outputs\) 均直接保存在 DPCoachStudio.exe 同级目录，可随时拷贝迁移。
+echo.
+pause
