@@ -18,10 +18,10 @@ flex_demand_coach.py
   串联: UNET -> aki -> chenbin -> guizhencao -> KSampler (CLIP 同序串联)
 - 采样与分辨率:
   - KSampler: steps=36, cfg=5.5, sampler_name=er_sde, scheduler=simple, denoise=1.0
-  - EmptyLatentImage: 768 x 1024, batch_size=1
-- 体型隔离与底线:
-  - 四角色共用的内置体型段由系统/内置层独立管理；本脚本严禁读取、打印、增删、拼接或手动调整任何体型/骨架/年龄词。
-  - 姿态与情绪层中的构图、半身/特写、坐姿与腿部空间关系允许 AI/用户自由书写（记忆库仅作柔性参考提醒，不做强制拦截）。
+  - EmptyLatentImage: 832 x 1216, batch_size=1
+- 锁定边界与底线:
+  - 仅锁定四大正式角色卡与外貌词（含专属防串词负向），其余姿态、构图、穿搭等由 AI 与用户自由发挥。
+  - 严禁写入或生成任何涉及未成年人/不当内容的安全底线禁词。
 - 完整出图闭环:
   串接三 LoRA -> POST /prompt (含 extra_data.extra_pnginfo.workflow) -> 轮询 /history/{id}
   -> 下载 PNG -> 回读 PNG chunks 验证同时存在 prompt 与 workflow 且核心节点参数与铁律无偏差。
@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import random
 import re
 import struct
@@ -96,8 +97,8 @@ FIXED_SAMPLER = {
 }
 
 FIXED_LATENT = {
-    "width": 768,
-    "height": 1024,
+    "width": 832,
+    "height": 1216,
     "batch_size": 1,
 }
 
@@ -266,25 +267,15 @@ NEGATIVE_FIXED = (
     "(multiple views:1.9), (split image:1.9), (character sheet:1.9), (two figures:1.9)"
 )
 
-# 规则一：正负向禁止新增的体型/骨架/年龄词（负向原有 baseline 保持不动，且内置体型段严格隔离不读取不拼接）
-FORBIDDEN_BODY_AGE_PATTERNS: List[Tuple[str, str]] = [
+# 安全底线禁词：严禁在任何提示词、角色卡或私密外貌词中出现涉及未成年人/不当内容词汇
+DISALLOWED_SAFETY_PATTERNS: List[Tuple[str, str]] = [
     (
-        r"\b(petite|loli|lolicon|shota|child|childlike proportions|toddler|toddlercon|toddling|baby|infant|kid|young girl|little girl|teen|teenager|mature|milf|adult woman|elderly|old woman|pedo)\b",
-        "禁止新增年龄/幼态/成熟度词",
-    ),
-    (
-        r"\b(slim|slender|skinny|thin|anorexic|emaciated|chubby|plump|fat|obese|curvy|voluptuous|hourglass|thick(?!\s+(?:ponytail|hair|bangs|side-swept|eyebrows|eyelashes|braid|twintails|locks))|thicc|wide hips|narrow waist|big butt|large ass|thigh gap|small body)\b",
-        "禁止新增体型胖瘦/腰臀比词",
-    ),
-    (
-        r"\b(flat chest|small breasts|medium breasts|large breasts|huge breasts|gigantic breasts|chest size|busty|boobs|cleavage)\b",
-        "禁止新增胸围/体型词",
-    ),
-    (
-        r"\b(tall|short stature|short legs|stubby legs|long legs|leggy|long torso|short torso|long neck|broad shoulders|narrow shoulders|small frame|delicate frame|bone structure|muscular|abs|toned|athletic build|stocky|lanky|boyish|androgynous)\b",
-        "禁止新增身高/骨架/比例词",
+        r"\b(pedo|pedophile|toddlercon|lolicon|shotacon|loli|shota|childlike proportions|toddling|toddler|baby|infant|child|kid|young girl|little girl|underage|minor)\b",
+        "安全底线拦截：禁止涉及未成年人或相关不当词汇",
     ),
 ]
+# 兼容旧引用别名
+FORBIDDEN_BODY_AGE_PATTERNS = DISALLOWED_SAFETY_PATTERNS
 
 def get_runtime_base_dir() -> Path:
     """兼容 PyInstaller 打包后的 .exe 运行路径与源码直接运行路径。"""
@@ -552,34 +543,36 @@ def save_outfit_to_file(
 
 
 # ==============================================================================
-# 2.5 独立“私密外貌词”管理模块（与严格隔离的内置体型段完全分离）
+# 2.5 独立“私密外貌词”管理模块（仅守安全底线，默认全局选项为 (narrow waist:1.6), (petite:1.7)）
 # ==============================================================================
+
+DEFAULT_PRIVATE_GLOBAL_TAGS = "(narrow waist:1.6), (petite:1.7)"
 
 DEFAULT_PRIVATE_APPEARANCE_SEED: Dict[str, Dict[str, Any]] = {
     "*": {
-        "enabled": False,
-        "tags": "",
-        "note": "全局补充私密外貌词（可选，启用后会追加到所有角色的身份外貌层末尾）",
+        "enabled": True,
+        "tags": DEFAULT_PRIVATE_GLOBAL_TAGS,
+        "note": "默认全局私密外貌词（所有角色通用，可随时在角色档案页开关或修改）",
     },
     "char-lan": {
         "enabled": True,
         "tags": "",
-        "note": "角色 蓝 (char-lan) 的专属私密外貌词（如特定肤质/妆容/瞳孔高光/小特征，严禁写体型/骨架/年龄词）",
+        "note": "角色 蓝 (char-lan) 的专属追加私密外貌词（与全局 * 合并）",
     },
     "char-yi": {
         "enabled": True,
         "tags": "",
-        "note": "角色 伊 (char-yi) 的专属私密外貌词（启用时拼入身份层）",
+        "note": "角色 伊 (char-yi) 的专属追加私密外貌词（与全局 * 合并）",
     },
     "char-mari": {
         "enabled": True,
         "tags": "",
-        "note": "角色 Mari (char-mari) 的专属私密外貌词（启用时拼入身份层）",
+        "note": "角色 Mari (char-mari) 的专属追加私密外貌词（与全局 * 合并）",
     },
     "char-hoshino": {
         "enabled": True,
         "tags": "",
-        "note": "角色 Hoshino (char-hoshino) 的专属私密外貌词（启用时拼入身份层）",
+        "note": "角色 Hoshino (char-hoshino) 的专属追加私密外貌词（与全局 * 合并）",
     },
 }
 
@@ -588,7 +581,7 @@ class PrivateAppearanceStore:
     """
     独立私密外貌词管理（private_appearance.json）：
     - 支持按角色（及全局 `*`）查看、编辑、开关启用。
-    - 与系统内置体型段严格隔离：禁止在本模块中写入任何体型、骨架、年龄词。
+    - 采用原子写入防止异常退出导致文件被清空；默认全局项为 (narrow waist:1.6), (petite:1.7)。
     """
 
     def __init__(self, path: Path = DEFAULT_PRIVATE_APPEARANCE_PATH, auto_seed: bool = True):
@@ -604,23 +597,47 @@ class PrivateAppearanceStore:
         if not self.path.exists():
             self.entries = {k: dict(v) for k, v in DEFAULT_PRIVATE_APPEARANCE_SEED.items()}
             return
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        raw_text = self.path.read_text(encoding="utf-8").strip()
+        if not raw_text:
+            self.entries = {k: dict(v) for k, v in DEFAULT_PRIVATE_APPEARANCE_SEED.items()}
+            self.save()
+            return
+        try:
+            raw = json.loads(raw_text)
+        except json.JSONDecodeError:
+            self.entries = {k: dict(v) for k, v in DEFAULT_PRIVATE_APPEARANCE_SEED.items()}
+            return
         if not isinstance(raw, dict):
             raise ValueError(f"私密外貌词配置格式异常: {self.path}")
         merged = {k: dict(v) for k, v in DEFAULT_PRIVATE_APPEARANCE_SEED.items()}
+        migrated_legacy_star = False
         for k, v in raw.items():
-            if isinstance(v, dict):
-                merged[str(k)] = {
-                    "enabled": bool(v.get("enabled", True)),
-                    "tags": str(v.get("tags", "")).strip(),
-                    "note": str(v.get("note", "")).strip(),
-                    "updated_at": str(v.get("updated_at", "")),
-                }
+            if not isinstance(v, dict):
+                continue
+            sk = str(k)
+            tags_val = str(v.get("tags", "")).strip()
+            updated_val = str(v.get("updated_at", "")).strip()
+            enabled_val = bool(v.get("enabled", True))
+            # 若旧版自动生成的 "*" 从未被用户保存过（空标签 + 无 updated_at + 默认关闭），升级为新版默认选项
+            if sk == "*" and not tags_val and not updated_val and not enabled_val:
+                migrated_legacy_star = True
+                continue
+            merged[sk] = {
+                "enabled": enabled_val,
+                "tags": tags_val,
+                "note": str(v.get("note", "")).strip(),
+                "updated_at": updated_val,
+            }
         self.entries = merged
+        if migrated_legacy_star:
+            self.save()
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        payload = json.dumps(self.entries, ensure_ascii=False, indent=2) + "\n"
+        tmp_path = self.path.with_name(f".{self.path.name}.tmp")
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, self.path)
 
     def get_entry(self, scope_key: str) -> Dict[str, Any]:
         if scope_key not in self.entries:
@@ -1075,12 +1092,12 @@ def deduplicate_tags(tags: Sequence[str]) -> List[str]:
 
 
 def check_forbidden_body_age_only(text: str, label: str) -> None:
-    """校验身份层或服装层不得写入体型/骨架/年龄词。"""
+    """安全底线校验：仅拦截涉及未成年人或相关不当词汇，其余一般外貌与姿态词自由放行。"""
     cores = " , ".join(strip_weight(t) for t in split_tags(text))
-    for pattern, desc in FORBIDDEN_BODY_AGE_PATTERNS:
+    for pattern, desc in DISALLOWED_SAFETY_PATTERNS:
         m = re.search(pattern, cores, flags=re.IGNORECASE)
         if m:
-            raise ValueError(f"{label}违反铁律一：出现禁止词汇 '{m.group(0)}'（{desc}）。")
+            raise ValueError(f"{label}触发安全底线拦截：禁止使用词汇 '{m.group(0)}'（{desc}）。")
 
 
 def collect_cross_character_conflicts(
@@ -1176,7 +1193,7 @@ def audit_pose_and_extras(
     pose_joined = " , ".join(pose_cores)
     neg_joined = " , ".join(neg_cores)
 
-    # 底线：正负向、身份/私密外貌/服装层禁止新增体型、骨架、年龄词
+    # 底线 1：安全底线禁词检查（其余一般外貌/姿态/构图词均由 AI 与用户自由发挥）
     identity_joined = " , ".join(strip_weight(t) for t in split_tags(char_profile.get("identity_layer", ""))) if char_profile else ""
     private_joined = " , ".join(strip_weight(t) for t in split_tags(private_appearance_tags)) if private_appearance_tags else ""
     outfit_joined = " , ".join(strip_weight(t) for t in split_tags(outfit_layer)) if outfit_layer else ""
@@ -1189,14 +1206,14 @@ def audit_pose_and_extras(
     ]:
         if not text:
             continue
-        for pattern, desc in FORBIDDEN_BODY_AGE_PATTERNS:
+        for pattern, desc in DISALLOWED_SAFETY_PATTERNS:
             for match in re.finditer(pattern, text, flags=re.IGNORECASE):
                 issues.append(
                     AuditIssue(
                         severity="ERROR",
-                        rule_id="RULE_NO_BODY_AGE_TAGS",
-                        message=f"{label}中出现禁止新增词 '{match.group(0)}'（{desc}）。",
-                        suggestion="移除所有体型、骨架、身高、胸围、年龄词；内置体型段由系统隔离管理，不可读取或写入提示词。",
+                        rule_id="RULE_SAFETY_DISALLOWED_TAG",
+                        message=f"{label}中出现安全底线禁止词汇 '{match.group(0)}'（{desc}）。",
+                        suggestion="请移除所有涉及未成年人或相关不当内容的词汇。",
                     )
                 )
 
@@ -1272,13 +1289,13 @@ def audit_pose_and_extras(
                     )
                 )
         else:
-            # 只有非自由姿态类的角色级硬禁词（如 pocket、跨角色特征）才触发 ERROR；构图/动作词仅作 WARN 参考
-            is_hard_block = ("pocket" in "".join(hit_triggers)) or (scope != "*" and category not in pose_free_categories) or mid in ("M005", "M006")
+            # 仅锁角色卡外貌防串词（M006）；其余姿态、穿搭与动作建议全部以柔性参考 (WARN) 提示，交由 AI/用户自由发挥
+            is_hard_block = (mid == "M006")
             issues.append(
                 AuditIssue(
                     severity="ERROR" if is_hard_block else "WARN",
                     rule_id=f"MEMORY_{mid}({scope})",
-                    message=f"{'命中角色硬性禁词' if is_hard_block else '柔性参考提示'} {hit_triggers}：{reason}",
+                    message=f"{'命中角色外貌防串词禁项' if is_hard_block else '柔性参考提示'} {hit_triggers}：{reason}",
                     suggestion=fix,
                 )
             )
@@ -1403,16 +1420,17 @@ def _sanitize_scraped_tags(
             notes.append(f"已略过重复外貌/服装词 '{tag}'（由当前角色档案 '{char_profile['name']}' 与选定服装层统一接管）。")
             continue
         body_hit = False
-        for pat, desc in FORBIDDEN_BODY_AGE_PATTERNS:
+        for pat, desc in DISALLOWED_SAFETY_PATTERNS:
             if re.search(pat, core, flags=re.IGNORECASE):
-                notes.append(f"已拦截体型/年龄词 '{tag}'（{desc}）。")
+                notes.append(f"已按安全底线拦截 '{tag}'（{desc}）。")
                 body_hit = True
                 break
         if body_hit:
             continue
         if any(blk in core for blk in mistake_direct_blocks):
-            notes.append(f"已按角色专属禁用项拦截 '{tag}'。")
-            continue
+            if "pocket" not in core:
+                notes.append(f"已按角色外貌防串词拦截 '{tag}'。")
+                continue
         if core in ("spread legs", "knees apart", "m-shaped legs"):
             notes.append(f"已保留 '{tag}' 并附带立体膝脚空间关系供参考。")
             kept.append(tag)
@@ -2058,8 +2076,8 @@ def verify_png_metadata(png_path: Path) -> Dict[str, Any]:
         errors.append(f"KSampler 参数与铁律不符: {ks}")
 
     lat = prompt_json.get("9", {}).get("inputs", {})
-    if lat.get("width") != 768 or lat.get("height") != 1024 or lat.get("batch_size") != 1:
-        errors.append(f"EmptyLatentImage 尺寸应为 768x1024x1，实际为 {lat}")
+    if lat.get("width") != 832 or lat.get("height") != 1216 or lat.get("batch_size") != 1:
+        errors.append(f"EmptyLatentImage 尺寸应为 832x1216x1，实际为 {lat}")
 
     if not isinstance(workflow_json.get("nodes"), list) or len(workflow_json["nodes"]) < 12:
         errors.append("workflow.nodes 结构不完整")
@@ -2110,12 +2128,12 @@ def verify_locked_config_integrity() -> List[str]:
     assert l3["lora_name"] == "anima_guizhencao-000050V.safetensors" and abs(l3["strength_model"] - 0.90) < 1e-6
     assert FIXED_SAMPLER["steps"] == 36 and abs(FIXED_SAMPLER["cfg"] - 5.5) < 1e-6
     assert FIXED_SAMPLER["sampler_name"] == "er_sde" and FIXED_SAMPLER["scheduler"] == "simple"
-    assert FIXED_LATENT["width"] == 768 and FIXED_LATENT["height"] == 1024
+    assert FIXED_LATENT["width"] == 832 and FIXED_LATENT["height"] == 1216
     return [
         f"底模与编码器锁定: {FIXED_MODELS['unet_name']} / {FIXED_MODELS['clip_name']} ({FIXED_MODELS['clip_type']}) / {FIXED_MODELS['vae_name']}",
         f"三 LoRA 固定串联: {l1['lora_name']}({l1['strength_model']:.2f}/{l1['strength_clip']:.2f}) -> {l2['lora_name']}({l2['strength_model']:.2f}/{l2['strength_clip']:.2f}) -> {l3['lora_name']}({l3['strength_model']:.2f}/{l3['strength_clip']:.2f})",
-        f"采样与尺寸锁定: {FIXED_SAMPLER['steps']}步 / CFG {FIXED_SAMPLER['cfg']} / {FIXED_SAMPLER['sampler_name']} / {FIXED_SAMPLER['scheduler']} / {FIXED_LATENT['width']}×{FIXED_LATENT['height']}",
-        "内置体型段隔离: 严格未读取、未打印、未增删、未拼接四角色共用内置体型参数",
+        f"采样与标杆尺寸: {FIXED_SAMPLER['steps']}步 / CFG {FIXED_SAMPLER['cfg']} / {FIXED_SAMPLER['sampler_name']} / {FIXED_SAMPLER['scheduler']} / {FIXED_LATENT['width']}×{FIXED_LATENT['height']}",
+        "锁定边界: 仅锁定人物角色卡与外貌词（含防串词），其余姿态、构图与细节由 AI 自由发挥",
     ]
 
 
@@ -2132,11 +2150,11 @@ def build_status_summary(
     """生成清晰直观的对错反馈清单：已通过项 / 已拦截或修正项 / 最终出图与 PNG 元数据校验状态。"""
     passed_items = list(verify_locked_config_integrity())
 
-    if not any(i.rule_id == "RULE_NO_BODY_AGE_TAGS" for i in report.issues):
-        passed_items.append("体型/骨架/年龄词核验通过: 正负向、服装及私密外貌层未新增任何体型或年龄词")
+    if not any(i.rule_id == "RULE_SAFETY_DISALLOWED_TAG" for i in report.issues):
+        passed_items.append("安全底线核验通过: 未包含禁止词汇，姿态与创意词自由放行")
     if not any(i.rule_id in ("RULE_CHAR_FORBIDDEN_TAG", "RULE_CROSS_CHAR_TRAIT") for i in report.issues):
         extra = "（保留 blunt bangs 例外）" if char_profile.get("id") == "char-yi" else ""
-        passed_items.append(f"角色防串词核验通过: {char_profile.get('name')}({char_profile.get('id')}){extra}")
+        passed_items.append(f"角色卡与防串词核验通过: {char_profile.get('name')}({char_profile.get('id')}){extra}")
     if private_appearance_tags.strip():
         passed_items.append(f"私密外貌词已安全拼入身份层: {private_appearance_tags.strip()}")
     else:

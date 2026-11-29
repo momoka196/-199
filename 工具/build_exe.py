@@ -30,8 +30,9 @@ import importlib.util
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -92,20 +93,57 @@ def build_pyinstaller_command(
     return cmd
 
 
+RUNTIME_DATA_FILES = (
+    "flex_memory_bank.jsonl",
+    "private_appearance.json",
+    "outfit_presets.json",
+    "private_outfit_presets.json",
+    "character_profiles.json",
+    "studio_localstorage.json",
+)
+
+
+def backup_existing_runtime_data(exe_dir: Path) -> Optional[Path]:
+    """在 PyInstaller --onedir --noconfirm 覆盖输出目录前，先备份已有用户数据与 outputs/。"""
+    if not exe_dir.exists():
+        return None
+    has_any = any((exe_dir / f).exists() for f in RUNTIME_DATA_FILES) or (exe_dir / "outputs").exists()
+    if not has_any:
+        return None
+    backup_dir = Path(tempfile.mkdtemp(prefix="dpcoach_runtime_backup_"))
+    for fname in RUNTIME_DATA_FILES:
+        src = exe_dir / fname
+        if src.exists():
+            shutil.copy2(src, backup_dir / fname)
+    out_src = exe_dir / "outputs"
+    if out_src.exists() and out_src.is_dir():
+        shutil.copytree(out_src, backup_dir / "outputs", dirs_exist_ok=True)
+    print(f"[INFO] 已暂存旧版外部数据，防止重新打包丢失: {backup_dir}")
+    return backup_dir
+
+
+def restore_runtime_data(backup_dir: Optional[Path], exe_dir: Path) -> None:
+    if backup_dir is None or not backup_dir.exists():
+        return
+    exe_dir.mkdir(parents=True, exist_ok=True)
+    for fname in RUNTIME_DATA_FILES:
+        src = backup_dir / fname
+        if src.exists():
+            shutil.copy2(src, exe_dir / fname)
+    out_src = backup_dir / "outputs"
+    if out_src.exists() and out_src.is_dir():
+        shutil.copytree(out_src, exe_dir / "outputs", dirs_exist_ok=True)
+    shutil.rmtree(backup_dir, ignore_errors=True)
+    print(f"[INFO] 已完整还原用户外部数据与 outputs/ 到: {exe_dir}")
+
+
 def sync_optional_runtime_files(target_dir: Path) -> None:
     """
     若用户已在 工具/ 下整理好记忆库或私密外貌词且 dist 目录尚未存在对应文件，
     顺手复制一份到 .exe 同级目录（绝不覆盖 dist 目录中已有配置）。
     """
     target_dir.mkdir(parents=True, exist_ok=True)
-    for fname in (
-        "flex_memory_bank.jsonl",
-        "private_appearance.json",
-        "outfit_presets.json",
-        "private_outfit_presets.json",
-        "character_profiles.json",
-        "studio_localstorage.json",
-    ):
+    for fname in RUNTIME_DATA_FILES:
         src = SCRIPT_DIR / fname
         dst = target_dir / fname
         if src.exists() and not dst.exists():
@@ -152,18 +190,23 @@ def main(argv: List[str] | None = None) -> int:
         print("[DRY-RUN] 检查完成，未执行实际打包。")
         return 0
 
-    proc = subprocess.run(cmd, cwd=str(PROJECT_ROOT))
+    exe_dir = (args.dist_dir.resolve() / args.name) if args.onedir else args.dist_dir.resolve()
+    backup_dir = backup_existing_runtime_data(exe_dir)
+    try:
+        proc = subprocess.run(cmd, cwd=str(PROJECT_ROOT))
+    finally:
+        restore_runtime_data(backup_dir, exe_dir)
+
     if proc.returncode != 0:
         print(f"[ERROR] PyInstaller 打包失败，退出码 {proc.returncode}", file=sys.stderr)
         return proc.returncode
 
-    exe_dir = (args.dist_dir.resolve() / args.name) if args.onedir else args.dist_dir.resolve()
     sync_optional_runtime_files(exe_dir)
     exe_suffix = ".exe" if sys.platform == "win32" else ""
     exe_path = exe_dir / f"{args.name}{exe_suffix}"
     print("\n=== 打包成功 ===")
     print(f"可执行文件: {exe_path}")
-    print(f"外部数据目录: {exe_dir} (首次启动会自动初始化 flex_memory_bank.jsonl / private_appearance.json / outputs/)")
+    print(f"外部数据目录: {exe_dir} (已保留现有配置，首次启动会自动初始化缺失文件)")
     return 0
 
 

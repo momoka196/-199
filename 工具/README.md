@@ -35,14 +35,14 @@
    - `aki_style.safetensors`: `1.30 / 1.30`
    - `anima_chenbin_v4_walkingmeat.safetensors`: `0.55 / 0.60`（**必须是 `0.55`**）
    - `anima_guizhencao-000050V.safetensors`: `0.90 / 0.80`
-3. **采样与尺寸**：`steps=36`、`cfg=5.5`、`sampler_name=er_sde`、`scheduler=simple`、`denoise=1.0`、`768 × 1024`。
-4. **四角色防串词与内置体型段严格隔离**：
+3. **采样与标杆尺寸**：`steps=36`、`cfg=5.5`、`sampler_name=er_sde`、`scheduler=simple`、`denoise=1.0`、`832 × 1216`。
+4. **仅锁人物角色卡与外貌词（含防串词）**：
    - 内置支持 `char-lan`（蓝）、`char-yi`（伊 / Ibuki，保留 `blunt bangs` 防串词例外）、`char-mari`（Mari）、`char-hoshino`（Hoshino）及各自专属 `forbiddenTags`。
-   - 四角色共用的系统内置体型段由底层严格隔离，工具**不读取、不打印、不展示、不增删、不拼接**；正负向及私密外貌词均禁止新增体型/骨架/年龄词。
+   - 独立私密外貌词（`private_appearance.json`）默认全局选项为 `(narrow waist:1.6), (petite:1.7)`，支持自动保存与重新打包无损保留。
 5. **完整出图闭环**：串接三 LoRA → `POST /prompt` 带 `extra_data.extra_pnginfo.workflow` → 轮询 `/history/{id}` → 下载 PNG → 回读验证 PNG 同时包含 `prompt` 和 `workflow`。
 
 ### 自由写作边界
-- **姿态与情绪层中的构图、半身/特写、坐姿与腿部空间关系允许 AI 或用户自由书写**，系统不再对此做硬性拦截，记忆库中的相关条目仅作「柔性参考提醒」。
+- **除人物角色卡与外貌词（及安全底线禁词）外，其余姿态、构图、半身/特写、坐姿与穿搭细节均由 AI 与用户自由发挥**，记忆库中的相关条目仅作「柔性参考提醒」。
 
 ---
 

@@ -94,16 +94,16 @@ class CoachAppController:
         l1, l2, l3 = core.FIXED_LORAS
         return (
             f"底模/编码器: {core.FIXED_MODELS['unet_name']} · {core.FIXED_MODELS['clip_name']}({core.FIXED_MODELS['clip_type']}) · {core.FIXED_MODELS['vae_name']}   |   "
-            f"采样: {core.FIXED_SAMPLER['steps']}步 / CFG {core.FIXED_SAMPLER['cfg']} / {core.FIXED_SAMPLER['sampler_name']} / {core.FIXED_SAMPLER['scheduler']} / {core.FIXED_LATENT['width']}×{core.FIXED_LATENT['height']}\n"
+            f"标杆采样: {core.FIXED_SAMPLER['steps']}步 / CFG {core.FIXED_SAMPLER['cfg']} / {core.FIXED_SAMPLER['sampler_name']} / {core.FIXED_SAMPLER['scheduler']} / {core.FIXED_LATENT['width']}×{core.FIXED_LATENT['height']}\n"
             f"三 LoRA 固定串联: {l1['lora_name']}({l1['strength_model']:.2f}/{l1['strength_clip']:.2f}) → "
             f"{l2['lora_name']}({l2['strength_model']:.2f}/{l2['strength_clip']:.2f}) → "
             f"{l3['lora_name']}({l3['strength_model']:.2f}/{l3['strength_clip']:.2f})   |   "
-            f"内置体型段严格隔离 · 姿态与构图词允许自由书写"
+            f"仅锁人物角色卡与外貌词 · 其余姿态/构图由 AI 自由发挥"
         )
 
     def get_locked_summary(self) -> str:
         lines = self.get_locked_summary_lines()
-        lines.append("自由写作边界: 姿态与情绪层的构图/半身/特写/坐姿腿部允许自由写；仅死守底模、三 LoRA(0.55)、采样、画幅、防串词与体型隔离")
+        lines.append("自由写作边界: 仅锁定人物角色卡与外貌词（含防串词）及安全底线；姿态、构图、半身/特写、穿搭细节均可由 AI/用户自由发挥")
         return "\n".join(lines)
 
     def list_character_keys(self) -> List[str]:
@@ -557,7 +557,7 @@ def launch_desktop_app() -> int:
     right_scroll.grid(row=0, column=0, sticky="nsew", pady=(0, 6))
 
     # --- 左侧卡片 1: 角色、服装与私密外貌词（紧凑排布，把更多首屏高度让给需求与按钮） ---
-    role_body = make_card(left_scroll, "角色 · 服装 · 私密外貌词", "内置体型段严格隔离")
+    role_body = make_card(left_scroll, "角色 · 服装 · 私密外貌词", "仅锁角色卡与外貌词")
 
     var_char = ctk.StringVar(value="char-lan")
     var_outfit = ctk.StringVar(value="softgirl_sailor")
@@ -645,7 +645,7 @@ def launch_desktop_app() -> int:
     iso_box.pack(fill="x", pady=(0, 4))
     lbl_iso_notice = ctk.CTkLabel(
         iso_box,
-        text="🔒 内置体型段已由底层严格隔离：不读取、不打印、不展示、不拼接；正负向禁止新增体型/骨架/年龄词。",
+        text="🔒 本工具仅锁定人物角色卡与外貌词（含防串词）及标杆 832×1216；其余姿态、构图与穿搭由 AI 自由发挥。",
         font=(ui_font, 10),
         text_color=C_WARN_TEXT,
         justify="left",
@@ -672,7 +672,7 @@ def launch_desktop_app() -> int:
 
     ctk.CTkLabel(
         demand_body,
-        text="参考 Tag（逗号分隔；构图与姿态词自由保留，仅拦截跨角色串词与体型词）",
+        text="参考 Tag（逗号分隔；仅拦截跨角色串词与安全底线词，其余自由保留）",
         font=(ui_font, 11, "bold"),
         text_color=C_TEXT,
         anchor="w",
@@ -1000,7 +1000,7 @@ def launch_desktop_app() -> int:
 
     lbl_img_preview = ctk.CTkLabel(
         preview_card,
-        text="出图预览区\n(768×1024\n验证后显示)",
+        text="出图预览区\n(832×1216\n验证后显示)",
         font=(ui_font, 10),
         text_color=C_MUTED,
         justify="center",
@@ -1712,8 +1712,8 @@ def launch_desktop_app() -> int:
     priv_explain = ctk.CTkLabel(
         priv_mgr_body,
         text=(
-            "说明：此处管理您个人的私密补充外貌词（按角色或全局 * 存放，可随时查看、编辑、开关启用）。\n"
-            "与「系统内置体型段」完全分离：四角色共用内置体型段仍由底层严格隔离（不读取、不打印、不拼接），此处也禁止填写体型/骨架/年龄词。"
+            "说明：此处管理您的独立私密外貌词（默认全局 * 选项为 (narrow waist:1.6), (petite:1.7)，会与当前角色专属词自动合并拼入身份层）。\n"
+            "已修复编辑后切换作用域、开关脱敏遮罩或重新打包时外貌词被清空的问题；编辑后会自动保存，也可随时手动点击保存。"
         ),
         font=(ui_font, 11),
         text_color=C_MUTED,
@@ -1724,7 +1724,7 @@ def launch_desktop_app() -> int:
     priv_explain.pack(fill="x", pady=(0, 8))
     bind_auto_wrap(priv_explain, container_widget=priv_mgr_body, min_wrap=440, padding=28)
 
-    var_priv_scope = ctk.StringVar(value="char-lan")
+    var_priv_scope = ctk.StringVar(value="*")
     var_priv_enabled = ctk.BooleanVar(value=True)
     var_priv_mask = ctk.BooleanVar(value=False)
     var_priv_note = ctk.StringVar(value="")
@@ -1765,21 +1765,25 @@ def launch_desktop_app() -> int:
     )
     sw_priv_mask.pack(side="left")
 
-    ctk.CTkLabel(priv_mgr_body, text="私密外貌词标签（英文逗号分隔；留空表示暂不追加）:", font=(ui_font, 11, "bold"), text_color=C_TEXT, anchor="w").pack(fill="x", pady=(2, 3))
+    lbl_priv_save_status = ctk.CTkLabel(priv_ctrl_row, text="● 已同步", font=(ui_font, 10), text_color=C_PASS_TEXT)
+    lbl_priv_save_status.pack(side="right", padx=(8, 0))
+
+    ctk.CTkLabel(priv_mgr_body, text="私密外貌词标签（英文逗号分隔；全局 * 默认为 (narrow waist:1.6), (petite:1.7)）:", font=(ui_font, 11, "bold"), text_color=C_TEXT, anchor="w").pack(fill="x", pady=(2, 3))
     txt_priv_tags = ctk.CTkTextbox(priv_mgr_body, height=84, wrap="word", font=(mono_font, 11), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
     txt_priv_tags.pack(fill="x", pady=(0, 6))
 
     priv_note_row = ctk.CTkFrame(priv_mgr_body, fg_color="transparent")
     priv_note_row.pack(fill="x", pady=(0, 6))
     ctk.CTkLabel(priv_note_row, text="备注:", font=(ui_font, 11), text_color=C_TEXT).pack(side="left", padx=(0, 8))
-    ctk.CTkEntry(priv_note_row, textvariable=var_priv_note, height=28, font=(ui_font, 11), fg_color=C_CARD_ALT, border_color=C_BORDER, placeholder_text="记录该私密外貌词用途").pack(side="left", fill="x", expand=True)
+    ent_priv_note = ctk.CTkEntry(priv_note_row, textvariable=var_priv_note, height=28, font=(ui_font, 11), fg_color=C_CARD_ALT, border_color=C_BORDER, placeholder_text="记录该私密外貌词用途")
+    ent_priv_note.pack(side="left", fill="x", expand=True)
 
     priv_footer_row = ctk.CTkFrame(priv_mgr_body, fg_color="transparent")
     priv_footer_row.pack(fill="x", pady=(2, 0))
 
-    lbl_priv_effective = ctk.CTkLabel(priv_footer_row, text="", font=(mono_font, 10), text_color=C_ACCENT, justify="left", anchor="w", wraplength=760)
+    lbl_priv_effective = ctk.CTkLabel(priv_footer_row, text="", font=(mono_font, 10), text_color=C_ACCENT, justify="left", anchor="w", wraplength=660)
     lbl_priv_effective.pack(side="left", fill="x", expand=True, padx=(0, 10))
-    bind_auto_wrap(lbl_priv_effective, container_widget=priv_footer_row, min_wrap=320, padding=220)
+    bind_auto_wrap(lbl_priv_effective, container_widget=priv_footer_row, min_wrap=280, padding=320)
 
     btn_save_private = ctk.CTkButton(
         priv_footer_row,
@@ -1792,24 +1796,29 @@ def launch_desktop_app() -> int:
     )
     btn_save_private.pack(side="right")
 
-    priv_edit_cache: Dict[str, str] = {"raw_tags": ""}
+    btn_reset_private_default = ctk.CTkButton(
+        priv_footer_row,
+        text="↩ 恢复默认词",
+        height=34,
+        width=112,
+        font=(ui_font, 11),
+        fg_color=C_CARD_ALT,
+        hover_color=C_BORDER,
+        border_width=1,
+        border_color=C_BORDER,
+        text_color=C_TEXT,
+    )
+    btn_reset_private_default.pack(side="right", padx=(0, 8))
 
-    def load_private_scope_into_form(scope_key: str) -> None:
-        entry = controller.get_private_entry(scope_key)
-        var_priv_enabled.set(bool(entry.get("enabled", True)))
-        var_priv_note.set(str(entry.get("note", "")))
-        raw_tags = str(entry.get("tags", ""))
-        priv_edit_cache["raw_tags"] = raw_tags
+    priv_form_state: Dict[str, Any] = {
+        "scope": "*",
+        "raw_tags": "",
+        "loading": False,
+        "dirty": False,
+        "autosave_after_id": None,
+    }
 
-        txt_priv_tags.configure(state="normal")
-        txt_priv_tags.delete("1.0", "end")
-        if var_priv_mask.get() and raw_tags:
-            masked = ", ".join(("*" * min(8, max(3, len(t)))) for t in core.split_tags(raw_tags))
-            txt_priv_tags.insert("1.0", masked)
-            txt_priv_tags.configure(state="disabled")
-        else:
-            txt_priv_tags.insert("1.0", raw_tags)
-
+    def _refresh_effective_label(scope_key: str) -> None:
         target_cid = var_char.get() if scope_key == "*" else scope_key
         eff = controller.get_effective_private_tags(target_cid, use_private=True)
         if var_priv_mask.get() and eff:
@@ -1817,28 +1826,47 @@ def launch_desktop_app() -> int:
         else:
             lbl_priv_effective.configure(text=f"[{target_cid}] 合并后生效私密词 (* + {target_cid}): {eff or '(空)'}")
 
-    def on_priv_mask_toggle() -> None:
-        if var_priv_mask.get():
-            priv_edit_cache["raw_tags"] = txt_priv_tags.get("1.0", "end").strip()
-            txt_priv_tags.configure(state="normal")
-            txt_priv_tags.delete("1.0", "end")
-            raw = priv_edit_cache["raw_tags"]
-            masked = ", ".join(("*" * min(8, max(3, len(t)))) for t in core.split_tags(raw)) if raw else ""
-            txt_priv_tags.insert("1.0", masked)
-            txt_priv_tags.configure(state="disabled")
-        else:
-            txt_priv_tags.configure(state="normal")
-            txt_priv_tags.delete("1.0", "end")
-            txt_priv_tags.insert("1.0", priv_edit_cache.get("raw_tags", ""))
-        load_private_scope_into_form(var_priv_scope.get())
+    def load_private_scope_into_form(scope_key: str) -> None:
+        priv_form_state["loading"] = True
+        try:
+            entry = controller.get_private_entry(scope_key)
+            priv_form_state["scope"] = scope_key
+            var_priv_enabled.set(bool(entry.get("enabled", True)))
+            var_priv_note.set(str(entry.get("note", "")))
+            raw_tags = str(entry.get("tags", ""))
+            priv_form_state["raw_tags"] = raw_tags
 
-    def on_save_private() -> None:
-        scope_k = var_priv_scope.get()
+            txt_priv_tags.configure(state="normal")
+            txt_priv_tags.delete("1.0", "end")
+            if var_priv_mask.get() and raw_tags:
+                masked = ", ".join(("*" * min(8, max(3, len(t)))) for t in core.split_tags(raw_tags))
+                txt_priv_tags.insert("1.0", masked)
+                txt_priv_tags.configure(state="disabled")
+            else:
+                txt_priv_tags.insert("1.0", raw_tags)
+
+            priv_form_state["dirty"] = False
+            lbl_priv_save_status.configure(text="● 已保存到本地", text_color=C_PASS_TEXT)
+            _refresh_effective_label(scope_key)
+        finally:
+            priv_form_state["loading"] = False
+
+    def persist_current_private_form(show_popup: bool = False, show_error: bool = True) -> bool:
+        pending_id = priv_form_state.get("autosave_after_id")
+        if pending_id:
+            try:
+                root.after_cancel(pending_id)
+            except Exception:
+                pass
+            priv_form_state["autosave_after_id"] = None
+
+        scope_k = str(priv_form_state.get("scope") or var_priv_scope.get())
         if var_priv_mask.get():
-            raw_tags = priv_edit_cache.get("raw_tags", "")
+            raw_tags = str(priv_form_state.get("raw_tags", ""))
         else:
-            raw_tags = txt_priv_tags.get("1.0", "end").strip()
-            priv_edit_cache["raw_tags"] = raw_tags
+            raw_tags = txt_priv_tags.get("1.0", "end-1c").strip()
+            priv_form_state["raw_tags"] = raw_tags
+
         try:
             controller.save_private_entry(
                 scope_key=scope_k,
@@ -1847,25 +1875,112 @@ def launch_desktop_app() -> int:
                 note=var_priv_note.get(),
             )
         except Exception as exc:
-            messagebox.showerror("私密外貌词校验失败", str(exc))
-            return
-        load_private_scope_into_form(scope_k)
+            lbl_priv_save_status.configure(text="● 校验未通过（保留当前编辑内容）", text_color=C_ERR_TEXT)
+            if show_error:
+                messagebox.showerror("私密外貌词校验失败", str(exc))
+            return False
+
+        priv_form_state["dirty"] = False
+        lbl_priv_save_status.configure(text="● 已保存到本地", text_color=C_PASS_TEXT)
+        _refresh_effective_label(scope_k)
         refresh_private_quick_banner()
         sync_prompt_preview_from_pose()
-        messagebox.showinfo("已保存", f"已保存 [{scope_k}] 私密外貌词到：\n{controller.private_path}")
+        if show_popup:
+            messagebox.showinfo("已保存", f"已保存 [{scope_k}] 私密外貌词到：\n{controller.private_path}")
+        return True
 
-    opt_priv_scope.configure(command=lambda v: load_private_scope_into_form(v))
+    def _schedule_private_autosave(*_args: Any) -> None:
+        if priv_form_state.get("loading"):
+            return
+        if not var_priv_mask.get():
+            priv_form_state["raw_tags"] = txt_priv_tags.get("1.0", "end-1c").strip()
+        priv_form_state["dirty"] = True
+        lbl_priv_save_status.configure(text="● 正在保存...", text_color=C_WARN_TEXT)
+        pending_id = priv_form_state.get("autosave_after_id")
+        if pending_id:
+            try:
+                root.after_cancel(pending_id)
+            except Exception:
+                pass
+        priv_form_state["autosave_after_id"] = root.after(450, lambda: persist_current_private_form(show_popup=False, show_error=False))
+
+    def on_priv_mask_toggle() -> None:
+        if var_priv_mask.get():
+            raw = txt_priv_tags.get("1.0", "end-1c").strip()
+            priv_form_state["raw_tags"] = raw
+            txt_priv_tags.configure(state="normal")
+            txt_priv_tags.delete("1.0", "end")
+            masked = ", ".join(("*" * min(8, max(3, len(t)))) for t in core.split_tags(raw)) if raw else ""
+            if masked:
+                txt_priv_tags.insert("1.0", masked)
+            txt_priv_tags.configure(state="disabled")
+        else:
+            txt_priv_tags.configure(state="normal")
+            txt_priv_tags.delete("1.0", "end")
+            txt_priv_tags.insert("1.0", str(priv_form_state.get("raw_tags", "")))
+        _refresh_effective_label(str(priv_form_state.get("scope") or var_priv_scope.get()))
+
+    def on_priv_scope_selected(new_scope: str) -> None:
+        old_scope = str(priv_form_state.get("scope") or new_scope)
+        if old_scope != new_scope and priv_form_state.get("dirty"):
+            if not persist_current_private_form(show_popup=False, show_error=True):
+                var_priv_scope.set(old_scope)
+                return
+        load_private_scope_into_form(new_scope)
+
+    def on_save_private() -> None:
+        persist_current_private_form(show_popup=True, show_error=True)
+
+    def on_reset_private_default() -> None:
+        priv_form_state["dirty"] = False
+        var_priv_scope.set("*")
+        controller.save_private_entry(
+            scope_key="*",
+            enabled=True,
+            tags=core.DEFAULT_PRIVATE_GLOBAL_TAGS,
+            note="默认全局私密外貌词（所有角色通用，可随时在角色档案页开关或修改）",
+        )
+        load_private_scope_into_form("*")
+        refresh_private_quick_banner()
+        sync_prompt_preview_from_pose()
+        messagebox.showinfo("已恢复默认", f"已恢复全局 (*) 默认选项：\n{core.DEFAULT_PRIVATE_GLOBAL_TAGS}")
+
+    opt_priv_scope.configure(command=on_priv_scope_selected)
+    sw_priv_enabled.configure(command=lambda: persist_current_private_form(show_popup=False, show_error=True))
     sw_priv_mask.configure(command=on_priv_mask_toggle)
     btn_save_private.configure(command=on_save_private)
+    btn_reset_private_default.configure(command=on_reset_private_default)
+    txt_priv_tags.bind("<KeyRelease>", _schedule_private_autosave)
+    txt_priv_tags.bind("<FocusOut>", lambda _e: persist_current_private_form(show_popup=False, show_error=False) if priv_form_state.get("dirty") else None)
+    ent_priv_note.bind("<KeyRelease>", _schedule_private_autosave)
+    ent_priv_note.bind("<FocusOut>", lambda _e: persist_current_private_form(show_popup=False, show_error=False) if priv_form_state.get("dirty") else None)
 
     def goto_private_manager() -> None:
+        if priv_form_state.get("dirty"):
+            persist_current_private_form(show_popup=False, show_error=False)
         tabview.set(TAB3_NAME)
         cid = var_char.get()
-        if cid in controller.list_private_scopes():
-            var_priv_scope.set(cid)
-            load_private_scope_into_form(cid)
+        cid_entry = controller.get_private_entry(cid)
+        target_scope = cid if str(cid_entry.get("tags", "")).strip() else "*"
+        if target_scope in controller.list_private_scopes():
+            var_priv_scope.set(target_scope)
+            load_private_scope_into_form(target_scope)
 
     btn_goto_private.configure(command=goto_private_manager)
+
+    def on_tab_changed() -> None:
+        if priv_form_state.get("dirty"):
+            persist_current_private_form(show_popup=False, show_error=False)
+        refresh_private_quick_banner()
+
+    tabview.configure(command=on_tab_changed)
+
+    def on_window_close() -> None:
+        if priv_form_state.get("dirty"):
+            persist_current_private_form(show_popup=False, show_error=False)
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_window_close)
 
     # --- 卡片 B: 四大正式角色档案卡片展示 ---
     chars_body = make_card(
@@ -1879,7 +1994,7 @@ def launch_desktop_app() -> int:
 
     ctk.CTkLabel(
         char_btn_row,
-        text="说明：char-yi（伊）保留 blunt bangs 防串词例外；内置体型段严格隔离不显示。",
+        text="说明：仅锁定人物角色卡与外貌词（char-yi 保留 blunt bangs 例外），其余姿态/构图由 AI 自由发挥。",
         font=(ui_font, 11),
         text_color=C_MUTED,
     ).pack(side="left")
@@ -1924,6 +2039,8 @@ def launch_desktop_app() -> int:
         opt_priv_scope.configure(values=controller.list_private_scopes())
 
     def on_load_localstorage() -> None:
+        if priv_form_state.get("dirty"):
+            persist_current_private_form(show_popup=False, show_error=False)
         fpath = filedialog.askopenfilename(
             title="选择从页面 localStorage 导出的 JSON 配置文件",
             initialdir=str(core.BASE_RUNTIME_DIR),
