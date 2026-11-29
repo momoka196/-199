@@ -17,8 +17,10 @@ if errorlevel 1 (
 )
 
 echo [1/3] 安装/更新桌面端与打包依赖 (customtkinter, pillow, pyinstaller)...
-python -m pip install --upgrade pip
-python -m pip install --upgrade customtkinter pillow pyinstaller
+set NO_PROXY=*
+set no_proxy=*
+"C:\Users\mmk\AppData\Local\Programs\Python\Python312\python.exe" -m pip install --upgrade pip
+"C:\Users\mmk\AppData\Local\Programs\Python\Python312\python.exe" -m pip install --upgrade customtkinter pillow pyinstaller
 if errorlevel 1 (
     echo [错误] 依赖安装失败，请检查网络或 pip 源配置。
     pause
@@ -27,7 +29,7 @@ if errorlevel 1 (
 
 echo.
 echo [2/3] 开始使用 PyInstaller 打包 DPCoachStudio.exe ...
-python 工具\build_exe.py --onefile
+"C:\Users\mmk\AppData\Local\Programs\Python\Python312\python.exe" 工具\build_exe.py --onedir
 if errorlevel 1 (
     echo [错误] 打包失败，请查看上方报错信息。
     pause
