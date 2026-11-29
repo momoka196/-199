@@ -4,14 +4,7 @@
 dp_coach_app.py
 ===============
 DP Coach Studio 现代化纯本地桌面客户端（CustomTkinter 柔和浅色卡片布局，支持浅色/深色切换）。
-直接复用 工具/flex_demand_coach.py 的单源锁定引擎：
-- 单源锁定配置：底模/CLIP/VAE、三 LoRA 固定串联（aki 1.30 / chenbin 0.55 / guizhencao 0.90）、采样 36/5.5/er_sde/simple、768×1024
-- 严格隔离四角色共用的内置体型段（不读取、不打印、不展示、不增删、不拼接；正负向禁止新增体型/骨架/年龄词）
-- 独立「私密外貌词」管理区（private_appearance.json，支持按全局 * 或四角色分别查看、编辑、开关）
-- 姿态与情绪层中的构图、半身/特写、坐姿与腿部空间关系允许自由书写（记忆库仅作柔性参考提醒，不再硬性卡死）
-- 记忆库默认以易读人话卡片展示，原始 JSON 代码默认折叠按需查看
-- 清晰状态核对区：分栏展示「已通过项 / 已拦截或修正项 / 最终出图与 PNG 元数据校验状态」
-- 兼容 PyInstaller --onedir / --onefile 打包，数据文件全部读写于 .exe 同级目录，不与 GitHub 代码冲突
+默认启动尺寸 1240x840 居中显示，适配高 DPI 屏幕，确保工作台核心输入区与底部 ComfyUI 出图/回读区一眼可见。
 """
 
 from __future__ import annotations
@@ -73,6 +66,17 @@ class CoachAppController:
 
     def get_locked_summary_lines(self) -> List[str]:
         return core.verify_locked_config_integrity()
+
+    def get_locked_compact_summary(self) -> str:
+        l1, l2, l3 = core.FIXED_LORAS
+        return (
+            f"底模/编码器: {core.FIXED_MODELS['unet_name']} · {core.FIXED_MODELS['clip_name']}({core.FIXED_MODELS['clip_type']}) · {core.FIXED_MODELS['vae_name']}   |   "
+            f"采样: {core.FIXED_SAMPLER['steps']}步 / CFG {core.FIXED_SAMPLER['cfg']} / {core.FIXED_SAMPLER['sampler_name']} / {core.FIXED_SAMPLER['scheduler']} / {core.FIXED_LATENT['width']}×{core.FIXED_LATENT['height']}\n"
+            f"三 LoRA 固定串联: {l1['lora_name']}({l1['strength_model']:.2f}/{l1['strength_clip']:.2f}) → "
+            f"{l2['lora_name']}({l2['strength_model']:.2f}/{l2['strength_clip']:.2f}) → "
+            f"{l3['lora_name']}({l3['strength_model']:.2f}/{l3['strength_clip']:.2f})   |   "
+            f"内置体型段严格隔离 · 姿态与构图词允许自由书写"
+        )
 
     def get_locked_summary(self) -> str:
         lines = self.get_locked_summary_lines()
@@ -227,7 +231,7 @@ class CoachAppController:
 
 
 # ==============================================================================
-# 2. 现代化 CustomTkinter 桌面客户端（默认柔和可爱浅色风格）
+# 2. 现代化 CustomTkinter 桌面客户端（1240x840 居中 · 默认柔和浅色主题）
 # ==============================================================================
 
 def _enable_windows_dpi_awareness() -> None:
@@ -258,6 +262,15 @@ def _pick_mono_font() -> str:
     return "DejaVu Sans Mono"
 
 
+def compute_centered_geometry(screen_w: int, screen_h: int, target_w: int = 1240, target_h: int = 840) -> Tuple[int, int, int, int]:
+    """计算默认 1240x840 并居中的窗口几何尺寸（小屏安全保护，不超出任务栏）。"""
+    w = min(target_w, max(980, screen_w - 32))
+    h = min(target_h, max(660, screen_h - 48))
+    x = max(0, (screen_w - w) // 2)
+    y = max(8, (screen_h - h) // 2 - 14)
+    return w, h, x, y
+
+
 def launch_desktop_app() -> int:
     _enable_windows_dpi_awareness()
 
@@ -286,11 +299,9 @@ def launch_desktop_app() -> int:
     ui_font = _pick_ui_font()
     mono_font = _pick_mono_font()
 
-    # 默认启用柔和可爱的浅色风格，保留浅色/深色切换
     ctk.set_appearance_mode("light")
     ctk.set_default_color_theme("blue")
 
-    # 柔和可爱浅色 & 护眼深色双模式色板 (light, dark)
     C_BG_APP = ("#FBF7FC", "#0F172A")
     C_CARD = ("#FFFFFF", "#162136")
     C_CARD_ALT = ("#F6F1FB", "#1C2942")
@@ -317,48 +328,58 @@ def launch_desktop_app() -> int:
     root = ctk.CTk()
     root.title("DP Coach Studio · 多角色动作工作台 / 私密外貌词 / ComfyUI 全链路回读")
 
-    # 自适应屏幕尺寸，保证在 125% / 150% DPI 缩放下也不会超出屏幕导致截断
     sw = max(1080, root.winfo_screenwidth())
     sh = max(720, root.winfo_screenheight())
-    init_w = min(1360, int(sw * 0.92))
-    init_h = min(860, int(sh * 0.88))
-    root.geometry(f"{init_w}x{init_h}+{(sw - init_w) // 2}+{(sh - init_h) // 2 - 16}")
-    root.minsize(980, 660)
+    init_w, init_h, pos_x, pos_y = compute_centered_geometry(sw, sh, target_w=1240, target_h=840)
+    root.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
+    root.minsize(1020, 680)
     root.configure(fg_color=C_BG_APP)
 
     bg_queue: queue.Queue[Tuple[str, Any]] = queue.Queue()
 
-    def bind_auto_wrap(label_widget: Any, min_wrap: int = 240, padding: int = 32) -> None:
+    def bind_auto_wrap(label_widget: Any, container_widget: Any = None, min_wrap: int = 220, padding: int = 34) -> None:
+        """
+        DPI 缩放安全的自动换行：
+        将容器 event.width 除以 CTk 缩放倍率后再赋给 wraplength，彻底消除高 DPI 下右侧文本截断。
+        """
+        target = container_widget or label_widget
+
         def _on_resize(event: Any) -> None:
-            w = max(min_wrap, int(event.width) - padding)
+            try:
+                scale = float(ctk.ScalingTracker.get_widget_scaling(label_widget))
+            except Exception:
+                scale = 1.0
+            logical_w = int(event.width / max(1.0, scale))
+            w = max(min_wrap, logical_w - padding)
             try:
                 label_widget.configure(wraplength=w)
             except Exception:
                 pass
-        label_widget.bind("<Configure>", _on_resize, add="+")
+
+        target.bind("<Configure>", _on_resize, add="+")
 
     # ------------------------------------------------------------------
-    # 顶部 Header + 单源锁定铁律摘要卡片
+    # 顶部 Header（紧凑双行锁定摘要，为下方工作台留出充足高度）
     # ------------------------------------------------------------------
-    header_card = ctk.CTkFrame(root, fg_color=C_CARD, border_width=1, border_color=C_BORDER, corner_radius=14)
-    header_card.pack(fill="x", padx=14, pady=(10, 6))
+    header_card = ctk.CTkFrame(root, fg_color=C_CARD, border_width=1, border_color=C_BORDER, corner_radius=12)
+    header_card.pack(fill="x", padx=12, pady=(8, 4))
 
     header_top = ctk.CTkFrame(header_card, fg_color="transparent")
-    header_top.pack(fill="x", padx=14, pady=(10, 2))
+    header_top.pack(fill="x", padx=12, pady=(7, 2))
 
     ctk.CTkLabel(
         header_top,
-        text="🌸 DP Coach Studio · 多角色动作拆解 & ComfyUI 全链路工作台",
-        font=(ui_font, 15, "bold"),
+        text="🌸 DP Coach Studio · 多角色工作台",
+        font=(ui_font, 14, "bold"),
         text_color=C_TEXT,
     ).pack(side="left")
 
     ctk.CTkLabel(
         header_top,
         text=f"数据目录: {core.BASE_RUNTIME_DIR}",
-        font=(mono_font, 11),
+        font=(mono_font, 10),
         text_color=C_MUTED,
-    ).pack(side="left", padx=(14, 0))
+    ).pack(side="left", padx=(12, 0))
 
     theme_var = ctk.StringVar(value="浅色")
 
@@ -370,23 +391,24 @@ def launch_desktop_app() -> int:
         values=["浅色", "深色"],
         variable=theme_var,
         command=on_theme_change,
-        width=112,
-        height=28,
-        font=(ui_font, 12),
+        width=104,
+        height=26,
+        font=(ui_font, 11),
         selected_color=C_PRIMARY_BTN,
         selected_hover_color=C_PRIMARY_HOVER,
     ).pack(side="right")
 
     locked_lbl = ctk.CTkLabel(
         header_card,
-        text=controller.get_locked_summary(),
-        font=(mono_font, 11),
+        text=controller.get_locked_compact_summary(),
+        font=(mono_font, 10),
         text_color=C_ACCENT,
         justify="left",
         anchor="w",
+        wraplength=1160,
     )
-    locked_lbl.pack(fill="x", padx=14, pady=(2, 10))
-    bind_auto_wrap(locked_lbl, min_wrap=520, padding=36)
+    locked_lbl.pack(fill="x", padx=12, pady=(0, 7))
+    bind_auto_wrap(locked_lbl, container_widget=header_card, min_wrap=560, padding=32)
 
     # ------------------------------------------------------------------
     # 主标签页容器
@@ -399,45 +421,60 @@ def launch_desktop_app() -> int:
         segmented_button_selected_hover_color=C_PRIMARY_HOVER,
         segmented_button_unselected_color=C_CARD,
         text_color=C_TEXT,
-        corner_radius=14,
+        corner_radius=12,
     )
-    tabview.pack(fill="both", expand=True, padx=14, pady=(0, 10))
-    tabview._segmented_button.configure(font=(ui_font, 13, "bold"), height=36)
+    tabview.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+    tabview._segmented_button.configure(font=(ui_font, 12, "bold"), height=32)
 
-    TAB1_NAME = "  1. 工作台 · 拆解与出图  "
-    TAB2_NAME = "  2. 记忆库 · 人话卡片浏览  "
-    TAB3_NAME = "  3. 角色档案 & 私密外貌词  "
+    TAB1_NAME = " 1. 工作台 · 拆解与出图 "
+    TAB2_NAME = " 2. 记忆库 · 人话卡片浏览 "
+    TAB3_NAME = " 3. 角色档案 & 私密外貌词 "
 
     tab_work = tabview.add(TAB1_NAME)
     tab_memory = tabview.add(TAB2_NAME)
     tab_chars = tabview.add(TAB3_NAME)
 
-    def make_card(parent: Any, title: str, subtitle: str = "", border_color: Any = C_BORDER, fg_color: Any = C_CARD) -> Any:
-        card = ctk.CTkFrame(parent, fg_color=fg_color, border_width=1, border_color=border_color, corner_radius=14)
-        card.pack(fill="x", pady=(0, 10))
+    def make_card(
+        parent: Any,
+        title: str,
+        subtitle: str = "",
+        border_color: Any = C_BORDER,
+        fg_color: Any = C_CARD,
+        pack_pady: Tuple[int, int] = (0, 8),
+        pack_fill: str = "x",
+    ) -> Any:
+        card = ctk.CTkFrame(parent, fg_color=fg_color, border_width=1, border_color=border_color, corner_radius=12)
+        card.pack(fill=pack_fill, pady=pack_pady)
         head = ctk.CTkFrame(card, fg_color="transparent")
-        head.pack(fill="x", padx=14, pady=(11, 4))
-        ctk.CTkLabel(head, text=title, font=(ui_font, 14, "bold"), text_color=C_TEXT, anchor="w").pack(side="left")
+        head.pack(fill="x", padx=12, pady=(8, 2))
+        ctk.CTkLabel(head, text=title, font=(ui_font, 13, "bold"), text_color=C_TEXT, anchor="w").pack(side="left")
         if subtitle:
-            ctk.CTkLabel(head, text=subtitle, font=(ui_font, 11), text_color=C_MUTED, anchor="e").pack(side="right")
+            ctk.CTkLabel(head, text=subtitle, font=(ui_font, 10), text_color=C_MUTED, anchor="e").pack(side="right")
         body = ctk.CTkFrame(card, fg_color="transparent")
-        body.pack(fill="both", expand=True, padx=14, pady=(2, 12))
+        body.pack(fill="both", expand=True, padx=12, pady=(2, 10))
         return body
 
     # ==================================================================
-    # Tab 1: 工作台（左右双 Scrollable 卡片列）
+    # Tab 1: 工作台（左列：角色与需求输入；右列：上滚动预览 + 底部固定出图回读面板）
     # ==================================================================
-    tab_work.grid_columnconfigure(0, weight=5, minsize=420)
-    tab_work.grid_columnconfigure(1, weight=6, minsize=500)
+    tab_work.grid_columnconfigure(0, weight=5, minsize=460)
+    tab_work.grid_columnconfigure(1, weight=6, minsize=560)
     tab_work.grid_rowconfigure(0, weight=1)
 
     left_scroll = ctk.CTkScrollableFrame(tab_work, fg_color="transparent")
     left_scroll.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=2)
 
-    right_scroll = ctk.CTkScrollableFrame(tab_work, fg_color="transparent")
-    right_scroll.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=2)
+    # 右列分上下：row=0 滚动预览与状态，row=1 固定在底部的 ComfyUI 出图与 PNG 回读区（永远不被挤出可视区）
+    right_col = ctk.CTkFrame(tab_work, fg_color="transparent")
+    right_col.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=2)
+    right_col.grid_columnconfigure(0, weight=1)
+    right_col.grid_rowconfigure(0, weight=1)
+    right_col.grid_rowconfigure(1, weight=0)
 
-    # --- 左侧卡片 1: 角色、服装与私密外貌词 ---
+    right_scroll = ctk.CTkScrollableFrame(right_col, fg_color="transparent")
+    right_scroll.grid(row=0, column=0, sticky="nsew", pady=(0, 6))
+
+    # --- 左侧卡片 1: 角色、服装与私密外貌词（紧凑排布，把更多首屏高度让给需求与按钮） ---
     role_body = make_card(left_scroll, "角色 · 服装 · 私密外貌词", "内置体型段严格隔离")
 
     var_char = ctk.StringVar(value="char-lan")
@@ -446,31 +483,32 @@ def launch_desktop_app() -> int:
     var_use_private = ctk.BooleanVar(value=True)
 
     grid_ro = ctk.CTkFrame(role_body, fg_color="transparent")
-    grid_ro.pack(fill="x", pady=(2, 6))
+    grid_ro.pack(fill="x", pady=(0, 5))
     grid_ro.grid_columnconfigure(1, weight=1)
+    grid_ro.grid_columnconfigure(3, weight=1)
 
-    ctk.CTkLabel(grid_ro, text="当前角色", font=(ui_font, 12, "bold"), text_color=C_TEXT).grid(row=0, column=0, sticky="w", pady=4, padx=(0, 10))
-    opt_char = ctk.CTkOptionMenu(grid_ro, variable=var_char, values=["char-lan"], font=(ui_font, 12), fg_color=C_PRIMARY_BTN, button_color=C_PRIMARY_HOVER, dynamic_resizing=False)
-    opt_char.grid(row=0, column=1, sticky="ew", pady=4)
+    ctk.CTkLabel(grid_ro, text="角色", font=(ui_font, 11, "bold"), text_color=C_TEXT).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=3)
+    opt_char = ctk.CTkOptionMenu(grid_ro, variable=var_char, values=["char-lan"], font=(ui_font, 11), height=28, fg_color=C_PRIMARY_BTN, button_color=C_PRIMARY_HOVER, dynamic_resizing=False)
+    opt_char.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=3)
 
-    ctk.CTkLabel(grid_ro, text="服装预设", font=(ui_font, 12, "bold"), text_color=C_TEXT).grid(row=1, column=0, sticky="w", pady=4, padx=(0, 10))
-    opt_outfit = ctk.CTkOptionMenu(grid_ro, variable=var_outfit, values=["softgirl_sailor"], font=(ui_font, 12), fg_color=C_PRIMARY_BTN, button_color=C_PRIMARY_HOVER, dynamic_resizing=False)
-    opt_outfit.grid(row=1, column=1, sticky="ew", pady=4)
+    ctk.CTkLabel(grid_ro, text="服装", font=(ui_font, 11, "bold"), text_color=C_TEXT).grid(row=0, column=2, sticky="w", padx=(0, 6), pady=3)
+    opt_outfit = ctk.CTkOptionMenu(grid_ro, variable=var_outfit, values=["softgirl_sailor"], font=(ui_font, 11), height=28, fg_color=C_PRIMARY_BTN, button_color=C_PRIMARY_HOVER, dynamic_resizing=False)
+    opt_outfit.grid(row=0, column=3, sticky="ew", pady=3)
 
-    ctk.CTkLabel(grid_ro, text="自定义服装", font=(ui_font, 12, "bold"), text_color=C_TEXT).grid(row=2, column=0, sticky="w", pady=4, padx=(0, 10))
-    ctk.CTkEntry(grid_ro, textvariable=var_custom_outfit, placeholder_text="留空则使用上方服装预设", font=(mono_font, 11), fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=2, column=1, sticky="ew", pady=4)
+    ctk.CTkLabel(grid_ro, text="自定义服装", font=(ui_font, 11, "bold"), text_color=C_TEXT).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=3)
+    ctk.CTkEntry(grid_ro, textvariable=var_custom_outfit, placeholder_text="留空则使用上方服装预设", font=(mono_font, 11), height=28, fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=1, column=1, columnspan=3, sticky="ew", pady=3)
 
     # 独立私密外貌词快捷区
     priv_quick_box = ctk.CTkFrame(role_body, fg_color=C_PRIV_BG, border_width=1, border_color=C_PRIV_BORDER, corner_radius=10)
-    priv_quick_box.pack(fill="x", pady=(4, 6))
+    priv_quick_box.pack(fill="x", pady=(2, 5))
 
     priv_q_top = ctk.CTkFrame(priv_quick_box, fg_color="transparent")
-    priv_q_top.pack(fill="x", padx=10, pady=(8, 2))
+    priv_q_top.pack(fill="x", padx=8, pady=(6, 2))
     sw_use_private = ctk.CTkSwitch(
         priv_q_top,
         text="启用「私密外貌词」拼入身份层",
         variable=var_use_private,
-        font=(ui_font, 12, "bold"),
+        font=(ui_font, 11, "bold"),
         text_color=C_TEXT,
         progress_color=C_PRIMARY_BTN,
     )
@@ -479,41 +517,42 @@ def launch_desktop_app() -> int:
     btn_goto_private = ctk.CTkButton(
         priv_q_top,
         text="查看 / 编辑私密词 →",
-        width=136,
-        height=26,
+        width=128,
+        height=24,
         font=(ui_font, 11, "bold"),
         fg_color=C_PRIMARY_BTN,
         hover_color=C_PRIMARY_HOVER,
     )
     btn_goto_private.pack(side="right")
 
-    lbl_priv_quick = ctk.CTkLabel(priv_quick_box, text="", font=(mono_font, 11), text_color=C_TEXT, justify="left", anchor="w")
-    lbl_priv_quick.pack(fill="x", padx=10, pady=(2, 8))
-    bind_auto_wrap(lbl_priv_quick, min_wrap=280, padding=24)
+    lbl_priv_quick = ctk.CTkLabel(priv_quick_box, text="", font=(mono_font, 10), text_color=C_TEXT, justify="left", anchor="w", wraplength=420)
+    lbl_priv_quick.pack(fill="x", padx=8, pady=(0, 6))
+    bind_auto_wrap(lbl_priv_quick, container_widget=priv_quick_box, min_wrap=240, padding=24)
 
-    iso_box = ctk.CTkFrame(role_body, fg_color=C_WARN_BG, border_width=1, border_color=C_WARN_BORDER, corner_radius=10)
-    iso_box.pack(fill="x", pady=(2, 6))
+    iso_box = ctk.CTkFrame(role_body, fg_color=C_WARN_BG, border_width=1, border_color=C_WARN_BORDER, corner_radius=8)
+    iso_box.pack(fill="x", pady=(0, 4))
     lbl_iso_notice = ctk.CTkLabel(
         iso_box,
-        text="🔒 四角色共用内置体型段已由底层严格隔离：本软件不读取、不打印、不展示、不增删、不拼接，正负向禁止新增体型/骨架/年龄词。",
-        font=(ui_font, 11),
+        text="🔒 内置体型段已由底层严格隔离：不读取、不打印、不展示、不拼接；正负向禁止新增体型/骨架/年龄词。",
+        font=(ui_font, 10),
         text_color=C_WARN_TEXT,
         justify="left",
         anchor="w",
+        wraplength=420,
     )
-    lbl_iso_notice.pack(fill="x", padx=10, pady=6)
-    bind_auto_wrap(lbl_iso_notice, min_wrap=280, padding=24)
+    lbl_iso_notice.pack(fill="x", padx=8, pady=5)
+    bind_auto_wrap(lbl_iso_notice, container_widget=iso_box, min_wrap=240, padding=24)
 
-    lbl_char_info = ctk.CTkLabel(role_body, text="", font=(mono_font, 11), text_color=C_MUTED, justify="left", anchor="w")
+    lbl_char_info = ctk.CTkLabel(role_body, text="", font=(mono_font, 10), text_color=C_MUTED, justify="left", anchor="w", wraplength=420)
     lbl_char_info.pack(fill="x", pady=(2, 0))
-    bind_auto_wrap(lbl_char_info, min_wrap=280, padding=20)
+    bind_auto_wrap(lbl_char_info, container_widget=role_body, min_wrap=240, padding=24)
 
-    # --- 左侧卡片 2: 需求拆解与参考 Tag ---
+    # --- 左侧卡片 2: 需求拆解与姿态编辑（增加自然语言需求框高度，按钮首屏清晰可见） ---
     demand_body = make_card(left_scroll, "需求拆解与姿态编辑", "姿态/构图/半身/坐姿腿部可自由书写")
 
-    ctk.CTkLabel(demand_body, text="自然语言动作 / 场景需求", font=(ui_font, 12, "bold"), text_color=C_TEXT, anchor="w").pack(fill="x", pady=(0, 4))
-    txt_demand = ctk.CTkTextbox(demand_body, height=96, wrap="word", font=(ui_font, 12), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
-    txt_demand.pack(fill="x", pady=(0, 8))
+    ctk.CTkLabel(demand_body, text="自然语言动作 / 场景需求", font=(ui_font, 12, "bold"), text_color=C_TEXT, anchor="w").pack(fill="x", pady=(0, 3))
+    txt_demand = ctk.CTkTextbox(demand_body, height=130, wrap="word", font=(ui_font, 12), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
+    txt_demand.pack(fill="x", pady=(0, 6))
     txt_demand.insert(
         "1.0",
         "模仿草神坐姿：双腿向前张开、双膝抬起、脚在前方内侧靠拢、上半身微后靠、单手在身后床面撑住重心、头部微偏",
@@ -522,36 +561,38 @@ def launch_desktop_app() -> int:
     ctk.CTkLabel(
         demand_body,
         text="参考 Tag（逗号分隔；构图与姿态词自由保留，仅拦截跨角色串词与体型词）",
-        font=(ui_font, 12, "bold"),
+        font=(ui_font, 11, "bold"),
         text_color=C_TEXT,
         anchor="w",
-    ).pack(fill="x", pady=(0, 4))
-    txt_scraped = ctk.CTkTextbox(demand_body, height=62, wrap="word", font=(mono_font, 11), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
-    txt_scraped.pack(fill="x", pady=(0, 8))
+    ).pack(fill="x", pady=(0, 3))
+    txt_scraped = ctk.CTkTextbox(demand_body, height=52, wrap="word", font=(mono_font, 11), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
+    txt_scraped.pack(fill="x", pady=(0, 6))
     txt_scraped.insert("1.0", "sitting on bed, spread legs")
 
     row_opts = ctk.CTkFrame(demand_body, fg_color="transparent")
-    row_opts.pack(fill="x", pady=(0, 8))
+    row_opts.pack(fill="x", pady=(0, 6))
     var_framing = ctk.StringVar(value="auto")
     var_count = ctk.StringVar(value="4")
 
-    ctk.CTkLabel(row_opts, text="生成构图偏好", font=(ui_font, 12), text_color=C_TEXT).pack(side="left", padx=(0, 6))
+    ctk.CTkLabel(row_opts, text="构图偏好", font=(ui_font, 11), text_color=C_TEXT).pack(side="left", padx=(0, 6))
     ctk.CTkOptionMenu(
         row_opts,
         variable=var_framing,
         values=["auto", "sitting", "waist", "closeup"],
-        width=108,
+        width=98,
+        height=26,
         font=(mono_font, 11),
         fg_color=C_PRIMARY_BTN,
         button_color=C_PRIMARY_HOVER,
-    ).pack(side="left", padx=(0, 14))
+    ).pack(side="left", padx=(0, 12))
 
-    ctk.CTkLabel(row_opts, text="候选组数", font=(ui_font, 12), text_color=C_TEXT).pack(side="left", padx=(0, 6))
+    ctk.CTkLabel(row_opts, text="候选组数", font=(ui_font, 11), text_color=C_TEXT).pack(side="left", padx=(0, 6))
     ctk.CTkSegmentedButton(
         row_opts,
         values=["1", "2", "3", "4"],
         variable=var_count,
-        width=132,
+        width=120,
+        height=26,
         font=(mono_font, 11),
         selected_color=C_PRIMARY_BTN,
         selected_hover_color=C_PRIMARY_HOVER,
@@ -566,33 +607,33 @@ def launch_desktop_app() -> int:
         row_action_btns,
         text="✨ 五维度生成差异化候选",
         height=38,
-        font=(ui_font, 13, "bold"),
+        font=(ui_font, 12, "bold"),
         fg_color=C_PRIMARY_BTN,
         hover_color=C_PRIMARY_HOVER,
     )
-    btn_coach.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+    btn_coach.grid(row=0, column=0, sticky="ew", padx=(0, 5))
 
     btn_audit = ctk.CTkButton(
         row_action_btns,
         text="🛡️ 核对当前姿态层对错",
         height=38,
-        font=(ui_font, 13, "bold"),
+        font=(ui_font, 12, "bold"),
         fg_color=C_CARD_ALT,
         hover_color=C_BORDER,
         border_width=1,
         border_color=C_BORDER,
         text_color=C_TEXT,
     )
-    btn_audit.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+    btn_audit.grid(row=0, column=1, sticky="ew", padx=(5, 0))
 
     # --- 左侧卡片 3: 命中好动作与参考笔记 ---
     notes_body = make_card(left_scroll, "命中的历史好动作与参考笔记", "非强制参考 · 辅助防僵硬")
-    txt_coach_notes = ctk.CTkTextbox(notes_body, height=165, wrap="word", font=(ui_font, 12), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
+    txt_coach_notes = ctk.CTkTextbox(notes_body, height=130, wrap="word", font=(ui_font, 11), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
     txt_coach_notes.pack(fill="both", expand=True)
     txt_coach_notes.insert("1.0", "点击“五维度生成差异化候选”后，这里将展示命中的好动作片段与温和参考提醒。")
     txt_coach_notes.configure(state="disabled")
 
-    # --- 右侧卡片 1: 动作候选与四层提示词组装 ---
+    # --- 右侧上部滚动区卡片 1: 动作候选与四层提示词组装 ---
     cand_body = make_card(right_scroll, "动作候选与四层提示词组装", "姿态层可自由编辑")
 
     cand_state: Dict[str, Any] = {"result": None, "current_idx": 0}
@@ -607,44 +648,42 @@ def launch_desktop_app() -> int:
         values=["候选 1", "候选 2", "候选 3", "候选 4"],
         variable=cand_seg_var,
         command=on_cand_seg_click,
-        font=(ui_font, 12, "bold"),
-        height=34,
+        font=(ui_font, 11, "bold"),
+        height=30,
         selected_color=C_PRIMARY_BTN,
         selected_hover_color=C_PRIMARY_HOVER,
     )
-    seg_cands.pack(fill="x", pady=(0, 8))
+    seg_cands.pack(fill="x", pady=(0, 6))
 
-    rationale_box = ctk.CTkFrame(cand_body, fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, corner_radius=10)
-    rationale_box.pack(fill="x", pady=(0, 8))
+    rationale_box = ctk.CTkFrame(cand_body, fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, corner_radius=8)
+    rationale_box.pack(fill="x", pady=(0, 6))
     lbl_cand_rationale = ctk.CTkLabel(
         rationale_box,
         text="点击左侧“五维度生成差异化候选”即可生成多组自然动作方案。",
-        font=(ui_font, 12, "bold"),
+        font=(ui_font, 11, "bold"),
         text_color=C_ACCENT,
         justify="left",
         anchor="w",
+        wraplength=540,
     )
-    lbl_cand_rationale.pack(fill="x", padx=10, pady=8)
-    bind_auto_wrap(lbl_cand_rationale, min_wrap=360, padding=28)
+    lbl_cand_rationale.pack(fill="x", padx=8, pady=6)
+    bind_auto_wrap(lbl_cand_rationale, container_widget=rationale_box, min_wrap=300, padding=24)
 
-    ctk.CTkLabel(cand_body, text="五维度拆解详情", font=(ui_font, 12, "bold"), text_color=C_TEXT, anchor="w").pack(fill="x", pady=(0, 4))
-    txt_dims = ctk.CTkTextbox(cand_body, height=130, wrap="word", font=(mono_font, 11), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
-    txt_dims.pack(fill="x", pady=(0, 8))
+    # 双列紧凑展示：左=姿态与情绪层编辑，右=五维度拆解详情
+    cand_split = ctk.CTkFrame(cand_body, fg_color="transparent")
+    cand_split.pack(fill="x", pady=(0, 6))
+    cand_split.grid_columnconfigure(0, weight=1)
+    cand_split.grid_columnconfigure(1, weight=1)
 
-    pose_head = ctk.CTkFrame(cand_body, fg_color="transparent")
-    pose_head.pack(fill="x", pady=(0, 4))
-    ctk.CTkLabel(
-        pose_head,
-        text="姿态与情绪层（可自由改写构图/半身/坐姿腿部，出图前仅核对底线）",
-        font=(ui_font, 12, "bold"),
-        text_color=C_TEXT,
-    ).pack(side="left")
+    pose_head = ctk.CTkFrame(cand_split, fg_color="transparent")
+    pose_head.grid(row=0, column=0, sticky="ew", padx=(0, 5), pady=(0, 3))
+    ctk.CTkLabel(pose_head, text="姿态与情绪层（可自由编辑）", font=(ui_font, 11, "bold"), text_color=C_TEXT).pack(side="left")
     btn_sync_preview = ctk.CTkButton(
         pose_head,
-        text="同步刷新预览",
-        width=108,
-        height=24,
-        font=(ui_font, 11),
+        text="同步预览",
+        width=74,
+        height=22,
+        font=(ui_font, 10),
         fg_color=C_CARD_ALT,
         hover_color=C_BORDER,
         border_width=1,
@@ -653,20 +692,25 @@ def launch_desktop_app() -> int:
     )
     btn_sync_preview.pack(side="right")
 
-    txt_pose_edit = ctk.CTkTextbox(cand_body, height=84, wrap="word", font=(mono_font, 11), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
-    txt_pose_edit.pack(fill="x", pady=(0, 8))
+    ctk.CTkLabel(cand_split, text="五维度拆解详情", font=(ui_font, 11, "bold"), text_color=C_TEXT, anchor="w").grid(row=0, column=1, sticky="w", padx=(5, 0), pady=(0, 3))
+
+    txt_pose_edit = ctk.CTkTextbox(cand_split, height=92, wrap="word", font=(mono_font, 11), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
+    txt_pose_edit.grid(row=1, column=0, sticky="nsew", padx=(0, 5))
+
+    txt_dims = ctk.CTkTextbox(cand_split, height=92, wrap="word", font=(mono_font, 10), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
+    txt_dims.grid(row=1, column=1, sticky="nsew", padx=(5, 0))
 
     ctk.CTkLabel(
         cand_body,
         text="完整四层正向（含启用的私密外貌词） + 负向（含角色专属防串负向）只读预览",
-        font=(ui_font, 12, "bold"),
+        font=(ui_font, 11, "bold"),
         text_color=C_TEXT,
         anchor="w",
-    ).pack(fill="x", pady=(0, 4))
-    txt_full_preview = ctk.CTkTextbox(cand_body, height=160, wrap="word", font=(mono_font, 11), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
+    ).pack(fill="x", pady=(0, 3))
+    txt_full_preview = ctk.CTkTextbox(cand_body, height=112, wrap="word", font=(mono_font, 10), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
     txt_full_preview.pack(fill="x")
 
-    # --- 右侧卡片 2: 清晰状态核对区（一眼看清对错） ---
+    # --- 右侧上部滚动区卡片 2: 清晰状态核对区（一眼看清对错） ---
     status_body = make_card(right_scroll, "状态核对清单 · 一眼看清对错", "已通过项 / 拦截与修正 / 出图校验")
 
     status_cols = ctk.CTkFrame(status_body, fg_color="transparent")
@@ -675,26 +719,26 @@ def launch_desktop_app() -> int:
     status_cols.grid_columnconfigure(1, weight=1)
 
     pass_box = ctk.CTkFrame(status_cols, fg_color=C_PASS_BG, border_width=1, border_color=C_PASS_BORDER, corner_radius=10)
-    pass_box.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 8))
-    ctk.CTkLabel(pass_box, text="✅ 已通过项", font=(ui_font, 12, "bold"), text_color=C_PASS_TEXT, anchor="w").pack(fill="x", padx=10, pady=(8, 2))
-    lbl_status_pass = ctk.CTkLabel(pass_box, text="等待生成或核对...", font=(ui_font, 11), text_color=C_PASS_TEXT, justify="left", anchor="w")
-    lbl_status_pass.pack(fill="x", padx=10, pady=(0, 8))
-    bind_auto_wrap(lbl_status_pass, min_wrap=200, padding=24)
+    pass_box.grid(row=0, column=0, sticky="nsew", padx=(0, 5), pady=(0, 6))
+    ctk.CTkLabel(pass_box, text="✅ 已通过项", font=(ui_font, 11, "bold"), text_color=C_PASS_TEXT, anchor="w").pack(fill="x", padx=8, pady=(6, 2))
+    lbl_status_pass = ctk.CTkLabel(pass_box, text="等待生成或核对...", font=(ui_font, 10), text_color=C_PASS_TEXT, justify="left", anchor="w", wraplength=240)
+    lbl_status_pass.pack(fill="x", padx=8, pady=(0, 6))
+    bind_auto_wrap(lbl_status_pass, container_widget=pass_box, min_wrap=160, padding=20)
 
     catch_box = ctk.CTkFrame(status_cols, fg_color=C_WARN_BG, border_width=1, border_color=C_WARN_BORDER, corner_radius=10)
-    catch_box.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 8))
-    lbl_catch_title = ctk.CTkLabel(catch_box, text="⚠️ 已拦截 / 修正 / 参考项", font=(ui_font, 12, "bold"), text_color=C_WARN_TEXT, anchor="w")
-    lbl_catch_title.pack(fill="x", padx=10, pady=(8, 2))
-    lbl_status_catch = ctk.CTkLabel(catch_box, text="暂无拦截或参考提示。", font=(ui_font, 11), text_color=C_WARN_TEXT, justify="left", anchor="w")
-    lbl_status_catch.pack(fill="x", padx=10, pady=(0, 8))
-    bind_auto_wrap(lbl_status_catch, min_wrap=200, padding=24)
+    catch_box.grid(row=0, column=1, sticky="nsew", padx=(5, 0), pady=(0, 6))
+    lbl_catch_title = ctk.CTkLabel(catch_box, text="⚠️ 已拦截 / 修正 / 参考项", font=(ui_font, 11, "bold"), text_color=C_WARN_TEXT, anchor="w")
+    lbl_catch_title.pack(fill="x", padx=8, pady=(6, 2))
+    lbl_status_catch = ctk.CTkLabel(catch_box, text="暂无拦截或参考提示。", font=(ui_font, 10), text_color=C_WARN_TEXT, justify="left", anchor="w", wraplength=240)
+    lbl_status_catch.pack(fill="x", padx=8, pady=(0, 6))
+    bind_auto_wrap(lbl_status_catch, container_widget=catch_box, min_wrap=160, padding=20)
 
     exec_status_box = ctk.CTkFrame(status_body, fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, corner_radius=10)
     exec_status_box.pack(fill="x")
-    ctk.CTkLabel(exec_status_box, text="🖼️ 最终出图与 PNG 元数据校验状态", font=(ui_font, 12, "bold"), text_color=C_TEXT, anchor="w").pack(fill="x", padx=10, pady=(8, 2))
-    lbl_status_exec = ctk.CTkLabel(exec_status_box, text="• [待出图] 尚未提交 ComfyUI 任务。", font=(ui_font, 11), text_color=C_MUTED, justify="left", anchor="w")
-    lbl_status_exec.pack(fill="x", padx=10, pady=(0, 8))
-    bind_auto_wrap(lbl_status_exec, min_wrap=360, padding=24)
+    ctk.CTkLabel(exec_status_box, text="🖼️ 最终出图与 PNG 元数据校验状态", font=(ui_font, 11, "bold"), text_color=C_TEXT, anchor="w").pack(fill="x", padx=8, pady=(6, 2))
+    lbl_status_exec = ctk.CTkLabel(exec_status_box, text="• [待出图] 尚未提交 ComfyUI 任务。", font=(ui_font, 10), text_color=C_MUTED, justify="left", anchor="w", wraplength=520)
+    lbl_status_exec.pack(fill="x", padx=8, pady=(0, 6))
+    bind_auto_wrap(lbl_status_exec, container_widget=exec_status_box, min_wrap=300, padding=20)
 
     def render_status_summary(summary: Dict[str, Any]) -> None:
         passed_lines = [f"• {item}" for item in summary.get("passed_items", [])]
@@ -732,8 +776,17 @@ def launch_desktop_app() -> int:
             lbl_status_exec.configure(text_color=C_MUTED)
         lbl_status_exec.configure(text="\n".join(ex_lines) if ex_lines else "• [待出图]")
 
-    # --- 右侧卡片 3: ComfyUI 全链路出图 & PNG Chunk 双字段回读验证 ---
-    exec_body = make_card(right_scroll, "ComfyUI 全链路出图 & PNG Chunk 回读验证", "三 LoRA 串联 + Workflow 嵌入")
+    # --- 右侧底部固定区: ComfyUI 全链路出图 & PNG Chunk 双字段回读验证（初始打开即清晰易点！） ---
+    exec_dock = ctk.CTkFrame(right_col, fg_color=C_CARD, border_width=1, border_color=C_BORDER, corner_radius=12)
+    exec_dock.grid(row=1, column=0, sticky="ew")
+
+    exec_head = ctk.CTkFrame(exec_dock, fg_color="transparent")
+    exec_head.pack(fill="x", padx=12, pady=(8, 2))
+    ctk.CTkLabel(exec_head, text="ComfyUI 全链路出图 & PNG Chunk 双字段回读验证", font=(ui_font, 13, "bold"), text_color=C_TEXT).pack(side="left")
+    ctk.CTkLabel(exec_head, text="三 LoRA 串联 + Workflow 嵌入", font=(ui_font, 10), text_color=C_MUTED).pack(side="right")
+
+    exec_body = ctk.CTkFrame(exec_dock, fg_color="transparent")
+    exec_body.pack(fill="x", padx=12, pady=(2, 10))
 
     var_server = ctk.StringVar(value="http://127.0.0.1:8188")
     var_seed = ctk.StringVar(value="")
@@ -741,24 +794,24 @@ def launch_desktop_app() -> int:
     var_prefix = ctk.StringVar(value="")
 
     grid_ex = ctk.CTkFrame(exec_body, fg_color="transparent")
-    grid_ex.pack(fill="x", pady=(0, 6))
+    grid_ex.pack(fill="x", pady=(0, 4))
     grid_ex.grid_columnconfigure(1, weight=2)
     grid_ex.grid_columnconfigure(3, weight=1)
     grid_ex.grid_columnconfigure(5, weight=1)
 
-    ctk.CTkLabel(grid_ex, text="ComfyUI 地址", font=(ui_font, 12), text_color=C_TEXT).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=4)
-    ctk.CTkEntry(grid_ex, textvariable=var_server, font=(mono_font, 11), fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=4)
+    ctk.CTkLabel(grid_ex, text="地址", font=(ui_font, 11), text_color=C_TEXT).grid(row=0, column=0, sticky="w", padx=(0, 4), pady=2)
+    ctk.CTkEntry(grid_ex, textvariable=var_server, height=26, font=(mono_font, 10), fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=2)
 
-    ctk.CTkLabel(grid_ex, text="Seed (空=随机)", font=(ui_font, 12), text_color=C_TEXT).grid(row=0, column=2, sticky="w", padx=(0, 6), pady=4)
-    ctk.CTkEntry(grid_ex, textvariable=var_seed, font=(mono_font, 11), fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=0, column=3, sticky="ew", padx=(0, 10), pady=4)
+    ctk.CTkLabel(grid_ex, text="Seed", font=(ui_font, 11), text_color=C_TEXT).grid(row=0, column=2, sticky="w", padx=(0, 4), pady=2)
+    ctk.CTkEntry(grid_ex, textvariable=var_seed, placeholder_text="空=随机", height=26, font=(mono_font, 10), fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=0, column=3, sticky="ew", padx=(0, 8), pady=2)
 
-    ctk.CTkLabel(grid_ex, text="文件前缀", font=(ui_font, 12), text_color=C_TEXT).grid(row=0, column=4, sticky="w", padx=(0, 6), pady=4)
-    ctk.CTkEntry(grid_ex, textvariable=var_prefix, font=(mono_font, 11), fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=0, column=5, sticky="ew", pady=4)
+    ctk.CTkLabel(grid_ex, text="前缀", font=(ui_font, 11), text_color=C_TEXT).grid(row=0, column=4, sticky="w", padx=(0, 4), pady=2)
+    ctk.CTkEntry(grid_ex, textvariable=var_prefix, placeholder_text="可选", height=26, font=(mono_font, 10), fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=0, column=5, sticky="ew", pady=2)
 
     row_dir = ctk.CTkFrame(exec_body, fg_color="transparent")
-    row_dir.pack(fill="x", pady=(0, 8))
-    ctk.CTkLabel(row_dir, text="输出目录", font=(ui_font, 12), text_color=C_TEXT).pack(side="left", padx=(0, 8))
-    ctk.CTkEntry(row_dir, textvariable=var_outdir, font=(mono_font, 11), fg_color=C_CARD_ALT, border_color=C_BORDER).pack(side="left", fill="x", expand=True, padx=(0, 8))
+    row_dir.pack(fill="x", pady=(0, 6))
+    ctk.CTkLabel(row_dir, text="输出目录", font=(ui_font, 11), text_color=C_TEXT).pack(side="left", padx=(0, 6))
+    ctk.CTkEntry(row_dir, textvariable=var_outdir, height=26, font=(mono_font, 10), fg_color=C_CARD_ALT, border_color=C_BORDER).pack(side="left", fill="x", expand=True, padx=(0, 6))
 
     def browse_outdir() -> None:
         chosen = filedialog.askdirectory(initialdir=var_outdir.get() or str(core.BASE_RUNTIME_DIR))
@@ -767,10 +820,10 @@ def launch_desktop_app() -> int:
 
     ctk.CTkButton(
         row_dir,
-        text="浏览目录...",
-        width=92,
-        height=30,
-        font=(ui_font, 12),
+        text="浏览...",
+        width=68,
+        height=26,
+        font=(ui_font, 11),
         fg_color=C_CARD_ALT,
         hover_color=C_BORDER,
         border_width=1,
@@ -780,64 +833,67 @@ def launch_desktop_app() -> int:
     ).pack(side="left")
 
     row_ex_btns = ctk.CTkFrame(exec_body, fg_color="transparent")
-    row_ex_btns.pack(fill="x", pady=(0, 10))
+    row_ex_btns.pack(fill="x", pady=(0, 6))
+    row_ex_btns.grid_columnconfigure(0, weight=2)
+    row_ex_btns.grid_columnconfigure(1, weight=1)
+    row_ex_btns.grid_columnconfigure(2, weight=1)
 
     btn_generate = ctk.CTkButton(
         row_ex_btns,
-        text="🚀 执行全链路出图 + PNG 回读",
-        height=38,
-        font=(ui_font, 13, "bold"),
+        text="🚀 执行全链路出图 + PNG 回读校验",
+        height=36,
+        font=(ui_font, 12, "bold"),
         fg_color=C_SUCCESS_BTN,
         hover_color=C_SUCCESS_HOVER,
     )
-    btn_generate.pack(side="left", padx=(0, 8))
+    btn_generate.grid(row=0, column=0, sticky="ew", padx=(0, 6))
 
     btn_dryrun = ctk.CTkButton(
         row_ex_btns,
-        text="📄 Dry-Run 校验 Payload",
-        height=38,
-        font=(ui_font, 12, "bold"),
+        text="📄 Dry-Run 预检",
+        height=36,
+        font=(ui_font, 11, "bold"),
         fg_color=C_CARD_ALT,
         hover_color=C_BORDER,
         border_width=1,
         border_color=C_BORDER,
         text_color=C_TEXT,
     )
-    btn_dryrun.pack(side="left", padx=(0, 8))
+    btn_dryrun.grid(row=0, column=1, sticky="ew", padx=(0, 6))
 
     btn_verify_png = ctk.CTkButton(
         row_ex_btns,
-        text="🔍 回读校验本地 PNG...",
-        height=38,
-        font=(ui_font, 12, "bold"),
+        text="🔍 回读校验本地 PNG",
+        height=36,
+        font=(ui_font, 11, "bold"),
         fg_color=C_CARD_ALT,
         hover_color=C_BORDER,
         border_width=1,
         border_color=C_BORDER,
         text_color=C_TEXT,
     )
-    btn_verify_png.pack(side="left")
+    btn_verify_png.grid(row=0, column=2, sticky="ew")
 
     exec_bottom = ctk.CTkFrame(exec_body, fg_color="transparent")
     exec_bottom.pack(fill="x")
     exec_bottom.grid_columnconfigure(0, weight=3)
     exec_bottom.grid_columnconfigure(1, weight=0)
 
-    txt_exec_log = ctk.CTkTextbox(exec_bottom, height=230, wrap="word", font=(mono_font, 11), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
-    txt_exec_log.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+    txt_exec_log = ctk.CTkTextbox(exec_bottom, height=132, wrap="word", font=(mono_font, 10), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
+    txt_exec_log.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
 
-    preview_card = ctk.CTkFrame(exec_bottom, fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, corner_radius=12, width=204, height=230)
+    preview_card = ctk.CTkFrame(exec_bottom, fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, corner_radius=10, width=138, height=132)
     preview_card.grid(row=0, column=1, sticky="ns")
     preview_card.grid_propagate(False)
 
     lbl_img_preview = ctk.CTkLabel(
         preview_card,
-        text="出图预览区\n(768×1024 按比例渲染\n验证通过后显示)",
-        font=(ui_font, 11),
+        text="出图预览区\n(768×1024\n验证后显示)",
+        font=(ui_font, 10),
         text_color=C_MUTED,
         justify="center",
     )
-    lbl_img_preview.pack(fill="both", expand=True, padx=6, pady=(6, 2))
+    lbl_img_preview.pack(fill="both", expand=True, padx=4, pady=(4, 2))
 
     preview_holder: Dict[str, Any] = {"ctk_img": None, "last_path": None}
 
@@ -858,9 +914,9 @@ def launch_desktop_app() -> int:
 
     btn_zoom_img = ctk.CTkButton(
         preview_card,
-        text="放大查看原图",
-        height=26,
-        font=(ui_font, 11),
+        text="放大查看",
+        height=22,
+        font=(ui_font, 10),
         fg_color=C_CARD,
         hover_color=C_BORDER,
         border_width=1,
@@ -869,16 +925,16 @@ def launch_desktop_app() -> int:
         command=open_full_preview,
         state="disabled",
     )
-    btn_zoom_img.pack(fill="x", padx=8, pady=(0, 8))
+    btn_zoom_img.pack(fill="x", padx=6, pady=(0, 5))
 
     def show_png_thumbnail(png_path_str: str) -> None:
         preview_holder["last_path"] = png_path_str
         if not has_pil:
-            lbl_img_preview.configure(image=None, text=f"已验证 PNG:\n{Path(png_path_str).name}\n(需 pillow 显示缩略图)")
+            lbl_img_preview.configure(image=None, text=f"已验证:\n{Path(png_path_str).name}")
             return
         try:
             im = Image.open(png_path_str)
-            max_w, max_h = 180, 184
+            max_w, max_h = 122, 96
             ratio = min(max_w / max(1, im.width), max_h / max(1, im.height))
             nw, nh = max(1, int(im.width * ratio)), max(1, int(im.height * ratio))
             cimg = ctk.CTkImage(light_image=im, dark_image=im, size=(nw, nh))
@@ -979,7 +1035,7 @@ def launch_desktop_app() -> int:
         cand_state["current_idx"] = idx
         c = cands[idx]
         status_txt = "通过" if c["audit_passed"] else "需修正"
-        lbl_cand_rationale.configure(text=f"【候选 {c['index']}: {c['title']} ({status_txt})】\n{c['rationale']}")
+        lbl_cand_rationale.configure(text=f"【候选 {c['index']}: {c['title']} ({status_txt})】 {c['rationale']}")
 
         txt_dims.configure(state="normal")
         txt_dims.delete("1.0", "end")
@@ -1108,7 +1164,7 @@ def launch_desktop_app() -> int:
         if res.get("status_summary"):
             render_status_summary(res["status_summary"])
         append_exec_log(f"[Dry-Run 校验 PASS] 角色={res['character']['name']} Seed={res['seed']}")
-        append_exec_log(json.dumps(res["submission_payload"], ensure_ascii=False, indent=2)[:2200] + "\n...(完整 API + Workflow 已通过核对)")
+        append_exec_log(json.dumps(res["submission_payload"], ensure_ascii=False, indent=2)[:2000] + "\n...(完整 API + Workflow 已通过核对)")
 
     def on_generate_click() -> None:
         pose_text = txt_pose_edit.get("1.0", "end").strip()
@@ -1180,40 +1236,41 @@ def launch_desktop_app() -> int:
     tab_memory.grid_columnconfigure(0, weight=1)
     tab_memory.grid_rowconfigure(1, weight=1)
 
-    mem_filter_card = ctk.CTkFrame(tab_memory, fg_color=C_CARD, border_width=1, border_color=C_BORDER, corner_radius=14)
-    mem_filter_card.grid(row=0, column=0, sticky="ew", pady=(4, 8))
+    mem_filter_card = ctk.CTkFrame(tab_memory, fg_color=C_CARD, border_width=1, border_color=C_BORDER, corner_radius=12)
+    mem_filter_card.grid(row=0, column=0, sticky="ew", pady=(4, 6))
 
     mem_top = ctk.CTkFrame(mem_filter_card, fg_color="transparent")
-    mem_top.pack(fill="x", padx=12, pady=10)
+    mem_top.pack(fill="x", padx=12, pady=8)
 
     var_mem_kind = ctk.StringVar(value="all")
     var_mem_char = ctk.StringVar(value="")
     var_mem_query = ctk.StringVar(value="")
 
-    ctk.CTkLabel(mem_top, text="类型", font=(ui_font, 12, "bold"), text_color=C_TEXT).pack(side="left", padx=(0, 6))
+    ctk.CTkLabel(mem_top, text="类型", font=(ui_font, 11, "bold"), text_color=C_TEXT).pack(side="left", padx=(0, 6))
     ctk.CTkOptionMenu(
         mem_top,
         variable=var_mem_kind,
         values=["all", "mistake", "good_pose"],
-        width=116,
+        width=112,
+        height=28,
         font=(mono_font, 11),
         fg_color=C_PRIMARY_BTN,
         button_color=C_PRIMARY_HOVER,
-    ).pack(side="left", padx=(0, 12))
+    ).pack(side="left", padx=(0, 10))
 
-    ctk.CTkLabel(mem_top, text="角色过滤(空=全部)", font=(ui_font, 12), text_color=C_TEXT).pack(side="left", padx=(0, 6))
-    ctk.CTkEntry(mem_top, textvariable=var_mem_char, width=124, placeholder_text="* 或 char-lan", font=(mono_font, 11), fg_color=C_CARD_ALT, border_color=C_BORDER).pack(side="left", padx=(0, 12))
+    ctk.CTkLabel(mem_top, text="角色过滤(空=全部)", font=(ui_font, 11), text_color=C_TEXT).pack(side="left", padx=(0, 6))
+    ctk.CTkEntry(mem_top, textvariable=var_mem_char, width=116, height=28, placeholder_text="* 或 char-lan", font=(mono_font, 11), fg_color=C_CARD_ALT, border_color=C_BORDER).pack(side="left", padx=(0, 10))
 
-    ctk.CTkLabel(mem_top, text="关键词", font=(ui_font, 12), text_color=C_TEXT).pack(side="left", padx=(0, 6))
-    ctk.CTkEntry(mem_top, textvariable=var_mem_query, width=180, placeholder_text="输入关键词搜索", font=(ui_font, 12), fg_color=C_CARD_ALT, border_color=C_BORDER).pack(side="left", padx=(0, 10))
+    ctk.CTkLabel(mem_top, text="关键词", font=(ui_font, 11), text_color=C_TEXT).pack(side="left", padx=(0, 6))
+    ctk.CTkEntry(mem_top, textvariable=var_mem_query, width=170, height=28, placeholder_text="输入关键词搜索", font=(ui_font, 11), fg_color=C_CARD_ALT, border_color=C_BORDER).pack(side="left", padx=(0, 8))
 
-    btn_mem_refresh = ctk.CTkButton(mem_top, text="🔄 检索 / 刷新", width=108, font=(ui_font, 12, "bold"), fg_color=C_PRIMARY_BTN, hover_color=C_PRIMARY_HOVER)
+    btn_mem_refresh = ctk.CTkButton(mem_top, text="🔄 检索 / 刷新", width=104, height=28, font=(ui_font, 11, "bold"), fg_color=C_PRIMARY_BTN, hover_color=C_PRIMARY_HOVER)
     btn_mem_refresh.pack(side="left", padx=(0, 8))
-    btn_mem_import = ctk.CTkButton(mem_top, text="📥 导入旧记忆文件 (.jsonl / .json)", width=210, font=(ui_font, 12, "bold"), fg_color=C_SUCCESS_BTN, hover_color=C_SUCCESS_HOVER)
+    btn_mem_import = ctk.CTkButton(mem_top, text="📥 导入旧记忆文件 (.jsonl / .json)", width=200, height=28, font=(ui_font, 11, "bold"), fg_color=C_SUCCESS_BTN, hover_color=C_SUCCESS_HOVER)
     btn_mem_import.pack(side="right")
 
-    mem_cards_scroll = ctk.CTkScrollableFrame(tab_memory, fg_color=C_CARD, border_width=1, border_color=C_BORDER, corner_radius=14)
-    mem_cards_scroll.grid(row=1, column=0, sticky="nsew", pady=(0, 8))
+    mem_cards_scroll = ctk.CTkScrollableFrame(tab_memory, fg_color=C_CARD, border_width=1, border_color=C_BORDER, corner_radius=12)
+    mem_cards_scroll.grid(row=1, column=0, sticky="nsew", pady=(0, 6))
 
     def _toggle_card_raw_json(json_box: Any, toggle_btn: Any, raw_text: str, state_dict: Dict[str, bool]) -> None:
         if state_dict["open"]:
@@ -1225,7 +1282,7 @@ def launch_desktop_app() -> int:
             json_box.delete("1.0", "end")
             json_box.insert("1.0", raw_text)
             json_box.configure(state="disabled")
-            json_box.pack(fill="x", padx=12, pady=(4, 10))
+            json_box.pack(fill="x", padx=10, pady=(4, 8))
             toggle_btn.configure(text="收起原始 JSON ▴")
             state_dict["open"] = True
 
@@ -1265,10 +1322,10 @@ def launch_desktop_app() -> int:
             badge_color = C_WARN_TEXT if is_mistake else C_PASS_TEXT
 
             card = ctk.CTkFrame(mem_cards_scroll, fg_color=card_bg, border_width=1, border_color=card_border, corner_radius=12)
-            card.pack(fill="x", padx=8, pady=(0, 8))
+            card.pack(fill="x", padx=6, pady=(0, 6))
 
             top_row = ctk.CTkFrame(card, fg_color="transparent")
-            top_row.pack(fill="x", padx=12, pady=(10, 4))
+            top_row.pack(fill="x", padx=10, pady=(8, 3))
 
             rid = rec.get("id", "?")
             kind_zh = "🛡️ 错题防复发" if is_mistake else "✨ 好动作参考"
@@ -1285,16 +1342,16 @@ def launch_desktop_app() -> int:
                 anchor="w",
             ).pack(side="left")
 
-            json_box = ctk.CTkTextbox(card, height=110, wrap="word", font=(mono_font, 10), fg_color=C_CARD, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
+            json_box = ctk.CTkTextbox(card, height=104, wrap="word", font=(mono_font, 10), fg_color=C_CARD, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
             toggle_state = {"open": False}
             raw_json_str = json.dumps(rec, ensure_ascii=False, indent=2)
 
             btn_raw = ctk.CTkButton(
                 top_row,
                 text="展开原始 JSON ▾",
-                width=116,
+                width=110,
                 height=24,
-                font=(ui_font, 11),
+                font=(ui_font, 10),
                 fg_color=C_CARD,
                 hover_color=C_BORDER,
                 border_width=1,
@@ -1331,23 +1388,24 @@ def launch_desktop_app() -> int:
             body_lbl = ctk.CTkLabel(
                 card,
                 text="\n".join(lines),
-                font=(ui_font, 12),
+                font=(ui_font, 11),
                 text_color=C_TEXT,
                 justify="left",
                 anchor="w",
+                wraplength=980,
             )
-            body_lbl.pack(fill="x", padx=12, pady=(0, 10))
-            bind_auto_wrap(body_lbl, min_wrap=480, padding=36)
+            body_lbl.pack(fill="x", padx=10, pady=(0, 8))
+            bind_auto_wrap(body_lbl, container_widget=card, min_wrap=420, padding=28)
 
     # 底部双录入卡片
     mem_forms = ctk.CTkFrame(tab_memory, fg_color="transparent")
-    mem_forms.grid(row=2, column=0, sticky="ew", pady=(0, 4))
+    mem_forms.grid(row=2, column=0, sticky="ew", pady=(0, 2))
     mem_forms.grid_columnconfigure(0, weight=1)
     mem_forms.grid_columnconfigure(1, weight=1)
 
-    card_m = ctk.CTkFrame(mem_forms, fg_color=C_CARD, border_width=1, border_color=C_BORDER, corner_radius=14)
+    card_m = ctk.CTkFrame(mem_forms, fg_color=C_CARD, border_width=1, border_color=C_BORDER, corner_radius=12)
     card_m.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-    ctk.CTkLabel(card_m, text="快速录入错题 (Mistake)", font=(ui_font, 13, "bold"), text_color=C_TEXT).pack(anchor="w", padx=12, pady=(10, 6))
+    ctk.CTkLabel(card_m, text="快速录入错题 (Mistake)", font=(ui_font, 12, "bold"), text_color=C_TEXT).pack(anchor="w", padx=10, pady=(8, 4))
 
     var_m_char = ctk.StringVar(value="*")
     var_m_cat = ctk.StringVar(value="limbs_spatial")
@@ -1357,7 +1415,7 @@ def launch_desktop_app() -> int:
     var_m_reason = ctk.StringVar(value="")
 
     m_grid = ctk.CTkFrame(card_m, fg_color="transparent")
-    m_grid.pack(fill="x", padx=12)
+    m_grid.pack(fill="x", padx=10)
     m_grid.grid_columnconfigure(1, weight=1)
     for r_i, (label, var, ph) in enumerate([
         ("角色 (*=全局)", var_m_char, "* 或 char-lan"),
@@ -1366,24 +1424,24 @@ def launch_desktop_app() -> int:
         ("修正建议", var_m_fix, "明确怎么改写效果更稳"),
         ("踩坑原因", var_m_reason, "说明之前为什么容易崩"),
     ]):
-        ctk.CTkLabel(m_grid, text=label, font=(ui_font, 11), text_color=C_TEXT).grid(row=r_i, column=0, sticky="w", pady=2, padx=(0, 8))
-        ctk.CTkEntry(m_grid, textvariable=var, placeholder_text=ph, font=(ui_font, 11), height=28, fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=r_i, column=1, sticky="ew", pady=2)
-    ctk.CTkLabel(m_grid, text="维度分类", font=(ui_font, 11), text_color=C_TEXT).grid(row=5, column=0, sticky="w", pady=2, padx=(0, 8))
+        ctk.CTkLabel(m_grid, text=label, font=(ui_font, 11), text_color=C_TEXT).grid(row=r_i, column=0, sticky="w", pady=2, padx=(0, 6))
+        ctk.CTkEntry(m_grid, textvariable=var, placeholder_text=ph, font=(ui_font, 11), height=26, fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=r_i, column=1, sticky="ew", pady=2)
+    ctk.CTkLabel(m_grid, text="维度分类", font=(ui_font, 11), text_color=C_TEXT).grid(row=5, column=0, sticky="w", pady=2, padx=(0, 6))
     ctk.CTkOptionMenu(
         m_grid,
         variable=var_m_cat,
         values=["framing_and_posture", "torso_and_support", "head_and_gaze", "limbs_spatial", "lighting_and_atmosphere", "global"],
-        font=(mono_font, 11),
-        height=28,
+        font=(mono_font, 10),
+        height=26,
         fg_color=C_PRIMARY_BTN,
         button_color=C_PRIMARY_HOVER,
     ).grid(row=5, column=1, sticky="ew", pady=2)
-    btn_add_mistake = ctk.CTkButton(card_m, text="➕ 保存到错题本", height=32, font=(ui_font, 12, "bold"), fg_color=C_PRIMARY_BTN, hover_color=C_PRIMARY_HOVER)
-    btn_add_mistake.pack(anchor="e", padx=12, pady=(8, 10))
+    btn_add_mistake = ctk.CTkButton(card_m, text="➕ 保存到错题本", height=30, font=(ui_font, 11, "bold"), fg_color=C_PRIMARY_BTN, hover_color=C_PRIMARY_HOVER)
+    btn_add_mistake.pack(anchor="e", padx=10, pady=(6, 8))
 
-    card_g = ctk.CTkFrame(mem_forms, fg_color=C_CARD, border_width=1, border_color=C_BORDER, corner_radius=14)
+    card_g = ctk.CTkFrame(mem_forms, fg_color=C_CARD, border_width=1, border_color=C_BORDER, corner_radius=12)
     card_g.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-    ctk.CTkLabel(card_g, text="快速录入好动作 (Good Pose)", font=(ui_font, 13, "bold"), text_color=C_TEXT).pack(anchor="w", padx=12, pady=(10, 6))
+    ctk.CTkLabel(card_g, text="快速录入好动作 (Good Pose)", font=(ui_font, 12, "bold"), text_color=C_TEXT).pack(anchor="w", padx=10, pady=(8, 4))
 
     var_g_char = ctk.StringVar(value="*")
     var_g_cat = ctk.StringVar(value="limbs_spatial")
@@ -1392,7 +1450,7 @@ def launch_desktop_app() -> int:
     var_g_note = ctk.StringVar(value="")
 
     g_grid = ctk.CTkFrame(card_g, fg_color="transparent")
-    g_grid.pack(fill="x", padx=12)
+    g_grid.pack(fill="x", padx=10)
     g_grid.grid_columnconfigure(1, weight=1)
     for r_i, (label, var, ph) in enumerate([
         ("角色 (*=全局)", var_g_char, "* 或 char-yi"),
@@ -1400,20 +1458,20 @@ def launch_desktop_app() -> int:
         ("动作标签 (逗号)", var_g_tags, "如: leaning back, one hand supporting"),
         ("适用说明", var_g_note, "适用场景与衔接注意事项"),
     ]):
-        ctk.CTkLabel(g_grid, text=label, font=(ui_font, 11), text_color=C_TEXT).grid(row=r_i, column=0, sticky="w", pady=2, padx=(0, 8))
-        ctk.CTkEntry(g_grid, textvariable=var, placeholder_text=ph, font=(ui_font, 11), height=28, fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=r_i, column=1, sticky="ew", pady=2)
-    ctk.CTkLabel(g_grid, text="维度分类", font=(ui_font, 11), text_color=C_TEXT).grid(row=4, column=0, sticky="w", pady=2, padx=(0, 8))
+        ctk.CTkLabel(g_grid, text=label, font=(ui_font, 11), text_color=C_TEXT).grid(row=r_i, column=0, sticky="w", pady=2, padx=(0, 6))
+        ctk.CTkEntry(g_grid, textvariable=var, placeholder_text=ph, font=(ui_font, 11), height=26, fg_color=C_CARD_ALT, border_color=C_BORDER).grid(row=r_i, column=1, sticky="ew", pady=2)
+    ctk.CTkLabel(g_grid, text="维度分类", font=(ui_font, 11), text_color=C_TEXT).grid(row=4, column=0, sticky="w", pady=2, padx=(0, 6))
     ctk.CTkOptionMenu(
         g_grid,
         variable=var_g_cat,
         values=["framing_and_posture", "torso_and_support", "head_and_gaze", "limbs_spatial", "lighting_and_atmosphere"],
-        font=(mono_font, 11),
-        height=28,
+        font=(mono_font, 10),
+        height=26,
         fg_color=C_PRIMARY_BTN,
         button_color=C_PRIMARY_HOVER,
     ).grid(row=4, column=1, sticky="ew", pady=2)
-    btn_add_good = ctk.CTkButton(card_g, text="➕ 保存到好动作库", height=32, font=(ui_font, 12, "bold"), fg_color=C_SUCCESS_BTN, hover_color=C_SUCCESS_HOVER)
-    btn_add_good.pack(anchor="e", padx=12, pady=(8, 10))
+    btn_add_good = ctk.CTkButton(card_g, text="➕ 保存到好动作库", height=30, font=(ui_font, 11, "bold"), fg_color=C_SUCCESS_BTN, hover_color=C_SUCCESS_HOVER)
+    btn_add_good.pack(anchor="e", padx=10, pady=(6, 8))
 
     def on_import_memory() -> None:
         fpath = filedialog.askopenfilename(
@@ -1497,13 +1555,14 @@ def launch_desktop_app() -> int:
             "说明：此处管理您个人的私密补充外貌词（按角色或全局 * 存放，可随时查看、编辑、开关启用）。\n"
             "与「系统内置体型段」完全分离：四角色共用内置体型段仍由底层严格隔离（不读取、不打印、不拼接），此处也禁止填写体型/骨架/年龄词。"
         ),
-        font=(ui_font, 12),
+        font=(ui_font, 11),
         text_color=C_MUTED,
         justify="left",
         anchor="w",
+        wraplength=980,
     )
-    priv_explain.pack(fill="x", pady=(0, 10))
-    bind_auto_wrap(priv_explain, min_wrap=480, padding=32)
+    priv_explain.pack(fill="x", pady=(0, 8))
+    bind_auto_wrap(priv_explain, container_widget=priv_mgr_body, min_wrap=440, padding=28)
 
     var_priv_scope = ctk.StringVar(value="char-lan")
     var_priv_enabled = ctk.BooleanVar(value=True)
@@ -1511,62 +1570,63 @@ def launch_desktop_app() -> int:
     var_priv_note = ctk.StringVar(value="")
 
     priv_ctrl_row = ctk.CTkFrame(priv_mgr_body, fg_color="transparent")
-    priv_ctrl_row.pack(fill="x", pady=(0, 8))
+    priv_ctrl_row.pack(fill="x", pady=(0, 6))
 
-    ctk.CTkLabel(priv_ctrl_row, text="选择作用域:", font=(ui_font, 12, "bold"), text_color=C_TEXT).pack(side="left", padx=(0, 8))
+    ctk.CTkLabel(priv_ctrl_row, text="选择作用域:", font=(ui_font, 11, "bold"), text_color=C_TEXT).pack(side="left", padx=(0, 8))
     opt_priv_scope = ctk.CTkOptionMenu(
         priv_ctrl_row,
         variable=var_priv_scope,
         values=controller.list_private_scopes(),
-        width=180,
-        font=(mono_font, 12),
+        width=170,
+        height=28,
+        font=(mono_font, 11),
         fg_color=C_PRIMARY_BTN,
         button_color=C_PRIMARY_HOVER,
     )
-    opt_priv_scope.pack(side="left", padx=(0, 18))
+    opt_priv_scope.pack(side="left", padx=(0, 16))
 
     sw_priv_enabled = ctk.CTkSwitch(
         priv_ctrl_row,
         text="启用该作用域私密外貌词",
         variable=var_priv_enabled,
-        font=(ui_font, 12, "bold"),
+        font=(ui_font, 11, "bold"),
         text_color=C_TEXT,
         progress_color=C_PRIMARY_BTN,
     )
-    sw_priv_enabled.pack(side="left", padx=(0, 18))
+    sw_priv_enabled.pack(side="left", padx=(0, 16))
 
     sw_priv_mask = ctk.CTkSwitch(
         priv_ctrl_row,
         text="防窥屏脱敏遮罩",
         variable=var_priv_mask,
-        font=(ui_font, 12),
+        font=(ui_font, 11),
         text_color=C_MUTED,
         progress_color=C_PRIMARY_BTN,
     )
     sw_priv_mask.pack(side="left")
 
-    ctk.CTkLabel(priv_mgr_body, text="私密外貌词标签（英文逗号分隔；留空表示暂不追加）:", font=(ui_font, 12, "bold"), text_color=C_TEXT, anchor="w").pack(fill="x", pady=(2, 4))
-    txt_priv_tags = ctk.CTkTextbox(priv_mgr_body, height=90, wrap="word", font=(mono_font, 12), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
-    txt_priv_tags.pack(fill="x", pady=(0, 8))
+    ctk.CTkLabel(priv_mgr_body, text="私密外貌词标签（英文逗号分隔；留空表示暂不追加）:", font=(ui_font, 11, "bold"), text_color=C_TEXT, anchor="w").pack(fill="x", pady=(2, 3))
+    txt_priv_tags = ctk.CTkTextbox(priv_mgr_body, height=84, wrap="word", font=(mono_font, 11), fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, text_color=C_TEXT)
+    txt_priv_tags.pack(fill="x", pady=(0, 6))
 
     priv_note_row = ctk.CTkFrame(priv_mgr_body, fg_color="transparent")
-    priv_note_row.pack(fill="x", pady=(0, 8))
-    ctk.CTkLabel(priv_note_row, text="备注:", font=(ui_font, 12), text_color=C_TEXT).pack(side="left", padx=(0, 8))
-    ctk.CTkEntry(priv_note_row, textvariable=var_priv_note, font=(ui_font, 12), fg_color=C_CARD_ALT, border_color=C_BORDER, placeholder_text="记录该私密外貌词用途").pack(side="left", fill="x", expand=True)
+    priv_note_row.pack(fill="x", pady=(0, 6))
+    ctk.CTkLabel(priv_note_row, text="备注:", font=(ui_font, 11), text_color=C_TEXT).pack(side="left", padx=(0, 8))
+    ctk.CTkEntry(priv_note_row, textvariable=var_priv_note, height=28, font=(ui_font, 11), fg_color=C_CARD_ALT, border_color=C_BORDER, placeholder_text="记录该私密外貌词用途").pack(side="left", fill="x", expand=True)
 
     priv_footer_row = ctk.CTkFrame(priv_mgr_body, fg_color="transparent")
-    priv_footer_row.pack(fill="x", pady=(4, 0))
+    priv_footer_row.pack(fill="x", pady=(2, 0))
 
-    lbl_priv_effective = ctk.CTkLabel(priv_footer_row, text="", font=(mono_font, 11), text_color=C_ACCENT, justify="left", anchor="w")
-    lbl_priv_effective.pack(side="left", fill="x", expand=True, padx=(0, 12))
-    bind_auto_wrap(lbl_priv_effective, min_wrap=360, padding=24)
+    lbl_priv_effective = ctk.CTkLabel(priv_footer_row, text="", font=(mono_font, 10), text_color=C_ACCENT, justify="left", anchor="w", wraplength=760)
+    lbl_priv_effective.pack(side="left", fill="x", expand=True, padx=(0, 10))
+    bind_auto_wrap(lbl_priv_effective, container_widget=priv_footer_row, min_wrap=320, padding=220)
 
     btn_save_private = ctk.CTkButton(
         priv_footer_row,
         text="💾 保存并同步到工作台",
-        height=36,
-        width=190,
-        font=(ui_font, 12, "bold"),
+        height=34,
+        width=184,
+        font=(ui_font, 11, "bold"),
         fg_color=C_SUCCESS_BTN,
         hover_color=C_SUCCESS_HOVER,
     )
@@ -1660,15 +1720,15 @@ def launch_desktop_app() -> int:
     ctk.CTkLabel(
         char_btn_row,
         text="说明：char-yi（伊）保留 blunt bangs 防串词例外；内置体型段严格隔离不显示。",
-        font=(ui_font, 12),
+        font=(ui_font, 11),
         text_color=C_MUTED,
     ).pack(side="left")
 
     btn_load_ls = ctk.CTkButton(
         char_btn_row,
         text="📂 导入页面 localStorage JSON 覆盖",
-        height=32,
-        font=(ui_font, 12, "bold"),
+        height=30,
+        font=(ui_font, 11, "bold"),
         fg_color=C_PRIMARY_BTN,
         hover_color=C_PRIMARY_HOVER,
     )
@@ -1683,23 +1743,23 @@ def launch_desktop_app() -> int:
 
         for cid, prof in controller.chars.items():
             cc = ctk.CTkFrame(chars_cards_container, fg_color=C_CARD_ALT, border_width=1, border_color=C_BORDER, corner_radius=12)
-            cc.pack(fill="x", pady=(0, 8))
+            cc.pack(fill="x", pady=(0, 6))
             ctk.CTkLabel(
                 cc,
                 text=f"👤 {prof.get('name')} ({cid})   ·   来源: {prof.get('source', 'builtin')}   ·   默认服装: {prof.get('default_outfit')}",
-                font=(ui_font, 13, "bold"),
+                font=(ui_font, 12, "bold"),
                 text_color=C_ACCENT,
                 anchor="w",
-            ).pack(fill="x", padx=12, pady=(10, 4))
+            ).pack(fill="x", padx=10, pady=(8, 3))
 
             detail_txt = (
                 f"公开外貌层：{prof.get('identity_layer', '')}\n"
                 f"专属防串负向：{prof.get('forbidden_tags', '')}\n"
                 f"备注：{prof.get('notes', '')}"
             )
-            dlbl = ctk.CTkLabel(cc, text=detail_txt, font=(ui_font, 12), text_color=C_TEXT, justify="left", anchor="w")
-            dlbl.pack(fill="x", padx=12, pady=(0, 10))
-            bind_auto_wrap(dlbl, min_wrap=480, padding=32)
+            dlbl = ctk.CTkLabel(cc, text=detail_txt, font=(ui_font, 11), text_color=C_TEXT, justify="left", anchor="w", wraplength=980)
+            dlbl.pack(fill="x", padx=10, pady=(0, 8))
+            bind_auto_wrap(dlbl, container_widget=cc, min_wrap=420, padding=28)
 
         opt_priv_scope.configure(values=controller.list_private_scopes())
 
