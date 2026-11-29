@@ -1,0 +1,2268 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+flex_demand_coach.py
+====================
+基于 Anima 软妹工作流（gen_softgirl_sailor 口径）扩展的多角色灵活需求拆解、
+错题/好动作记忆库（JSONL，支持全局与指定角色）防复发审计、ComfyUI 全链路出图与 PNG 元数据回读验证工具。
+
+严格锁定（不可更改）：
+- 底模 / CLIP / VAE:
+  - UNETLoader: anima-base-v1.0.safetensors (D:\\ComfyUI\\models\\diffusion_models)
+  - CLIPLoader: qwen_3_06b_base.safetensors (type=stable_diffusion)
+  - VAELoader:  qwen_image_vae.safetensors
+- 三个 LoRA 串联顺序与权重:
+  1. aki_style.safetensors (1.30 / 1.30)
+  2. anima_chenbin_v4_walkingmeat.safetensors (0.55 / 0.60)  # 必须是 0.55
+  3. anima_guizhencao-000050V.safetensors (0.90 / 0.80)
+  串联: UNET -> aki -> chenbin -> guizhencao -> KSampler (CLIP 同序串联)
+- 采样与分辨率:
+  - KSampler: steps=36, cfg=5.5, sampler_name=er_sde, scheduler=simple, denoise=1.0
+  - EmptyLatentImage: 768 x 1024, batch_size=1
+- 体型隔离铁律:
+  - 四角色共用的内置体型段由系统/内置层独立管理；本脚本严禁读取、打印、增删、拼接或手动调整任何体型/骨架/年龄词。
+- 构图铁律:
+  - 禁止出现 upper body；半身用 medium shot, from waist up；头像/特写用 close-up, portrait；坐姿/腿部动作明确坐姿与腿部空间关系。
+- 完整出图闭环:
+  串接三 LoRA -> POST /prompt (含 extra_data.extra_pnginfo.workflow) -> 轮询 /history/{id}
+  -> 下载 PNG -> 回读 PNG chunks 验证同时存在 prompt 与 workflow 且核心节点参数与铁律无偏差。
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import random
+import re
+import struct
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+# ==============================================================================
+# 1. 铁律固定配置（任何运行模式均不可更改）
+# ==============================================================================
+
+FIXED_MODELS = {
+    "unet_name": "anima-base-v1.0.safetensors",
+    "unet_dir_hint": r"D:\ComfyUI\models\diffusion_models",
+    "unet_weight_dtype": "default",
+    "clip_name": "qwen_3_06b_base.safetensors",
+    "clip_type": "stable_diffusion",
+    "vae_name": "qwen_image_vae.safetensors",
+}
+
+FIXED_LORAS: List[Dict[str, Any]] = [
+    {
+        "lora_name": "aki_style.safetensors",
+        "strength_model": 1.30,
+        "strength_clip": 1.30,
+        "role": "画风",
+    },
+    {
+        "lora_name": "anima_chenbin_v4_walkingmeat.safetensors",
+        "strength_model": 0.55,  # 铁律：必须是 0.55，不可写成 0.50
+        "strength_clip": 0.60,
+        "role": "角色",
+    },
+    {
+        "lora_name": "anima_guizhencao-000050V.safetensors",
+        "strength_model": 0.90,
+        "strength_clip": 0.80,
+        "role": "细节",
+    },
+]
+
+FIXED_SAMPLER = {
+    "steps": 36,
+    "cfg": 5.5,
+    "sampler_name": "er_sde",
+    "scheduler": "simple",
+    "denoise": 1.0,
+}
+
+FIXED_LATENT = {
+    "width": 768,
+    "height": 1024,
+    "batch_size": 1,
+}
+
+QUALITY_PREFIX = (
+    "@4x0style, akistyle, masterpiece, best quality, very aesthetic, "
+    "absurdres, detailed face, beautiful face, detailed eyes"
+)
+
+# ------------------------------------------------------------------------------
+# 四大正式角色档案配置字典（CHARACTER_PROFILES）与服装预设（OUTFIT_PRESETS）
+# 说明：
+# - 严格隔离内置体型段：此处仅存外貌（appearance/identity_layer）与专属防串负向（forbidden_tags），
+#   不含任何体型/骨架/年龄词。
+# - 支持通过页面 localStorage 导出 JSON（studio_localstorage.json / --localstorage-json）
+#   以及 character_profiles.json 覆盖；若页面 localStorage 存在自定义角色配置，以页面实际配置为准。
+# ------------------------------------------------------------------------------
+
+CHARACTER_PROFILES: Dict[str, Dict[str, Any]] = {
+    "char-lan": {
+        "id": "char-lan",
+        "name": "蓝",
+        "aliases": ["char-lan", "lan", "蓝", "blue", "softgirl_lan"],
+        "identity_layer": (
+            "black hair, very long hair, low twintails, black hair ribbon, "
+            "blunt bangs, hair between eyes, yellow eyes, tareme, pale skin"
+        ),
+        "forbidden_tags": (
+            "blonde hair, side ponytail, pointed ears, demon horns, halo, "
+            "bat wings, heart shaped tail, hoshino, mari"
+        ),
+        # 蓝与伊之间的严格互斥特征（用于交叉串词检测；blunt bangs 属于例外，不在此列）
+        "exclusive_traits": [
+            "black hair",
+            "very long hair",
+            "low twintails",
+            "black hair ribbon",
+            "hair between eyes",
+            "half-closed eyes",
+            "tareme",
+        ],
+        "allowed_overlap_with": {"char-yi": ["blunt bangs"]},
+        "default_outfit": "softgirl_sailor",
+        "notes": "蓝 = 黑发 + 超长发 + 低双马尾 + 黑发带 + 齐刘海 + 黄瞳 + tareme + 白肤。",
+    },
+    "char-yi": {
+        "id": "char-yi",
+        "name": "伊",
+        "aliases": ["char-yi", "yi", "伊", "ibuki", "伊吹"],
+        "identity_layer": (
+            "(ibuki (blue archive):1.1), (pointed ears:1.3), (small demon horns:1.3), "
+            "(golden spiked halo:1.4), (black bat wings:1.3), (heart shaped demon tail:1.3), "
+            "(blonde hair:1.3), (side ponytail:1.7), (ponytail on side:1.5), "
+            "(swept bangs:1.3), loose hair strands framing face, yellow eyes, "
+            "long eyelashes, (fair skin:1.1)"
+        ),
+        "forbidden_tags": (
+            "black hair, very long hair, low twintails, black hair ribbon, "
+            "tareme, hoshino, mari"
+        ),
+        # 注意：blunt bangs 在伊的卡上属于允许例外，不视为蓝的违规串词
+        "exclusive_traits": [
+            "ibuki",
+            "pointed ears",
+            "small demon horns",
+            "demon horns",
+            "golden spiked halo",
+            "black bat wings",
+            "bat wings",
+            "heart shaped demon tail",
+            "heart shaped tail",
+            "blonde hair",
+            "side ponytail",
+            "ponytail on side",
+            "swept bangs",
+        ],
+        "allowed_overlap_with": {"char-lan": ["blunt bangs"]},
+        "default_outfit": "softgirl_sailor",
+        "notes": "伊 (Ibuki) = 金发 + 侧马尾 + 斜刘海 + 尖耳 + 小恶魔角 + 金色尖刺光环 + 黑蝙蝠翼 + 心形尾 + 黄瞳 + 长睫毛（允许 blunt bangs）。",
+    },
+    "char-mari": {
+        "id": "char-mari",
+        "name": "Mari",
+        "aliases": ["char-mari", "mari", "玛丽"],
+        "identity_layer": (
+            "(mari (blue archive):1.1), (orange hair:1.5), (very long low twintails:1.5), "
+            "tied low at the nape, one thick ponytail draped over shoulder reaching waist, "
+            "the other flowing behind, thick side-swept bangs, soft face-framing sidelocks, "
+            "loose wavy ends, blue eyes, fluffy cat ears, golden halo"
+        ),
+        "forbidden_tags": (
+            "black hair, blonde hair, pink hair, yellow eyes, tareme, pointed ears, demon horns"
+        ),
+        "exclusive_traits": [
+            "mari",
+            "orange hair",
+            "tied low at the nape",
+            "fluffy cat ears",
+            "cat ears",
+            "blue eyes",
+        ],
+        "allowed_overlap_with": {},
+        "default_outfit": "softgirl_sailor",
+        "notes": "Mari = 橙发 + 超长低双马尾（系在颈后）+ 蓝瞳 + 猫耳 + 金光环。",
+    },
+    "char-hoshino": {
+        "id": "char-hoshino",
+        "name": "Hoshino",
+        "aliases": ["char-hoshino", "hoshino", "星野"],
+        "identity_layer": (
+            "(hoshino (blue archive):1.1), (pink hair:1.6), (long hair:1.3), "
+            "(bangs:1.2), (heterochromia:1.5), (blue eyes:1.2), (yellow eyes:1.2), "
+            "(golden halo:1.5), (halo:1.4)"
+        ),
+        "forbidden_tags": (
+            "black hair, blonde hair, orange hair, cat ears, tied low at the nape, "
+            "tareme, pointed ears"
+        ),
+        "exclusive_traits": [
+            "hoshino",
+            "pink hair",
+            "heterochromia",
+        ],
+        "allowed_overlap_with": {},
+        "default_outfit": "softgirl_sailor",
+        "notes": "Hoshino = 粉发 + 长发 + 异色瞳（蓝/黄）+ 金光环。",
+    },
+}
+
+OUTFIT_PRESETS: Dict[str, Dict[str, Any]] = {
+    "softgirl_sailor": {
+        "id": "softgirl_sailor",
+        "name": "宽松短袖水手服（默认）",
+        "outfit_layer": (
+            "(loose sailor blouse:1.6), (oversized shirt:1.5), "
+            "white short-sleeve sailor blouse, short sleeves, navy sailor collar, "
+            "red neckerchief, (navy pleated skirt:1.4), white thighhighs, (fully clothed:1.5)"
+        ),
+    },
+    "casual_cardigan": {
+        "id": "casual_cardigan",
+        "name": "宽松针织开衫常服（扩展）",
+        "outfit_layer": (
+            "(oversized knit cardigan:1.4), white collared blouse, "
+            "pleated midi skirt, crew socks, (fully clothed:1.5)"
+        ),
+    },
+    "lounge_sweater": {
+        "id": "lounge_sweater",
+        "name": "居家宽松长袖毛衣（扩展）",
+        "outfit_layer": (
+            "(loose knit sweater:1.5), long sleeves, pleated skirt, "
+            "white thighhighs, (fully clothed:1.5)"
+        ),
+    },
+}
+
+NEGATIVE_FIXED = (
+    "worst quality, low quality, blurry, jpeg artifacts, text, watermark, signature, "
+    "bad hands, extra digits, fewer digits, too many fingers, bad anatomy, "
+    "(censored:1.5), censor bar, (bar censor:1.5), (mosaic:1.5), pixelated, "
+    "(yellow skin:1.8), (sallow skin:1.7), (yellow tint:1.7), (color cast:1.4), "
+    "plastic skin, waxy skin, porcelain skin, ghost skin, "
+    "(long legs:1.5), (tall:1.4), (leggy:1.5), (large breasts:1.5), curvy, "
+    "(male body:1.5), (male torso:1.6), male face, "
+    "(pocket:1.6), (breast pocket:1.6), (chest pocket:1.6), (shirt pocket:1.6), "
+    "(multiple views:1.9), (split image:1.9), (character sheet:1.9), (two figures:1.9)"
+)
+
+# 规则一：正负向禁止新增的体型/骨架/年龄词（负向原有 baseline 保持不动，且内置体型段严格隔离不读取不拼接）
+FORBIDDEN_BODY_AGE_PATTERNS: List[Tuple[str, str]] = [
+    (
+        r"\b(petite|loli|lolicon|shota|child|childlike proportions|toddler|toddlercon|toddling|baby|infant|kid|young girl|little girl|teen|teenager|mature|milf|adult woman|elderly|old woman|pedo)\b",
+        "禁止新增年龄/幼态/成熟度词",
+    ),
+    (
+        r"\b(slim|slender|skinny|thin|anorexic|emaciated|chubby|plump|fat|obese|curvy|voluptuous|hourglass|thick(?!\s+(?:ponytail|hair|bangs|side-swept|eyebrows|eyelashes|braid|twintails|locks))|thicc|wide hips|narrow waist|big butt|large ass|thigh gap|small body)\b",
+        "禁止新增体型胖瘦/腰臀比词",
+    ),
+    (
+        r"\b(flat chest|small breasts|medium breasts|large breasts|huge breasts|gigantic breasts|chest size|busty|boobs|cleavage)\b",
+        "禁止新增胸围/体型词",
+    ),
+    (
+        r"\b(tall|short stature|short legs|stubby legs|long legs|leggy|long torso|short torso|long neck|broad shoulders|narrow shoulders|small frame|delicate frame|bone structure|muscular|abs|toned|athletic build|stocky|lanky|boyish|androgynous)\b",
+        "禁止新增身高/骨架/比例词",
+    ),
+]
+
+DEFAULT_MEMORY_PATH = Path(__file__).resolve().parent / "flex_memory_bank.jsonl"
+DEFAULT_PROFILES_PATH = Path(__file__).resolve().parent / "character_profiles.json"
+DEFAULT_LOCALSTORAGE_PATH = Path(__file__).resolve().parent / "studio_localstorage.json"
+
+
+# ==============================================================================
+# 2. 多角色、专属负向与页面 localStorage 覆盖解析
+# ==============================================================================
+
+def _normalize_tags_field(val: Any) -> str:
+    if isinstance(val, list):
+        return ", ".join(str(x).strip() for x in val if str(x).strip())
+    if isinstance(val, str):
+        return val.strip()
+    return ""
+
+
+def _ingest_localstorage_characters(
+    raw_obj: Any,
+    chars: Dict[str, Dict[str, Any]],
+) -> None:
+    """
+    解析页面 localStorage 导出的配置，若存在自定义角色配置则以页面实际配置为准。
+    严格隔离：显式忽略任何 bodyType / shared.bodyType 字段，绝不读取、打印或拼接内置体型段。
+    """
+    if not isinstance(raw_obj, dict):
+        return
+
+    # 兼容直接传入 studio config、{state: ...} 或 {characters: ...}
+    candidate_blocks: List[Any] = []
+    if "characters" in raw_obj:
+        candidate_blocks.append(raw_obj["characters"])
+    if isinstance(raw_obj.get("state"), dict) and "characters" in raw_obj["state"]:
+        candidate_blocks.append(raw_obj["state"]["characters"])
+    if isinstance(raw_obj.get("config"), dict) and "characters" in raw_obj["config"]:
+        candidate_blocks.append(raw_obj["config"]["characters"])
+
+    for block in candidate_blocks:
+        items: List[Tuple[Optional[str], Dict[str, Any]]] = []
+        if isinstance(block, dict):
+            for k, v in block.items():
+                if isinstance(v, dict):
+                    items.append((str(k), v))
+        elif isinstance(block, list):
+            for v in block:
+                if isinstance(v, dict):
+                    items.append((v.get("id"), v))
+
+        for key_id, entry in items:
+            cid = str(entry.get("id") or key_id or "").strip()
+            if not cid:
+                continue
+            base = dict(chars.get(cid, {"id": cid, "aliases": [cid], "default_outfit": "softgirl_sailor"}))
+            if entry.get("name"):
+                base["name"] = str(entry["name"]).strip()
+            else:
+                base.setdefault("name", cid)
+            # 兼容 appearance 或 identity_layer 字段名
+            app_text = _normalize_tags_field(entry.get("appearance") or entry.get("identity_layer"))
+            if app_text:
+                base["identity_layer"] = app_text
+            if "forbiddenTags" in entry or "forbidden_tags" in entry:
+                forb = _normalize_tags_field(entry.get("forbiddenTags") or entry.get("forbidden_tags"))
+                base["forbidden_tags"] = forb
+            if entry.get("default_outfit") or entry.get("defaultOutfit"):
+                base["default_outfit"] = str(entry.get("default_outfit") or entry.get("defaultOutfit")).strip()
+            if entry.get("aliases"):
+                base["aliases"] = list(dict.fromkeys([cid, base["name"], *entry["aliases"]]))
+            else:
+                base["aliases"] = list(dict.fromkeys([cid, base["name"], *base.get("aliases", [])]))
+            base["source"] = "page_localstorage"
+            chars[cid] = base
+
+
+def load_merged_profiles(
+    profiles_file: Path = DEFAULT_PROFILES_PATH,
+    localstorage_arg: Optional[str] = None,
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """
+    加载角色与服装配置，优先级：
+    内置 CHARACTER_PROFILES < character_profiles.json < 页面 localStorage 配置（若存在，以页面实际配置为准）。
+    """
+    chars = {k: dict(v) for k, v in CHARACTER_PROFILES.items()}
+    outfits = {k: dict(v) for k, v in OUTFIT_PRESETS.items()}
+
+    if profiles_file.exists():
+        data = json.loads(profiles_file.read_text(encoding="utf-8"))
+        for cid, cinfo in data.get("characters", {}).items():
+            merged = dict(chars.get(cid, {}))
+            merged.update(cinfo)
+            chars[cid] = merged
+        for oid, oinfo in data.get("outfits", {}).items():
+            outfits[oid] = dict(oinfo)
+
+    ls_path = Path(localstorage_arg) if localstorage_arg else DEFAULT_LOCALSTORAGE_PATH
+    if localstorage_arg and not ls_path.exists():
+        # 允许直接传 JSON 字符串
+        try:
+            ls_data = json.loads(localstorage_arg)
+            _ingest_localstorage_characters(ls_data, chars)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"--localstorage-json 既不是存在的文件也不是合法 JSON: {exc}") from exc
+    elif ls_path.exists():
+        ls_data = json.loads(ls_path.read_text(encoding="utf-8"))
+        _ingest_localstorage_characters(ls_data, chars)
+
+    return chars, outfits
+
+
+def resolve_character_profile(
+    character_query: str,
+    chars: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    q = (character_query or "char-lan").strip().lower()
+    if q in chars:
+        return chars[q]
+    for cid, prof in chars.items():
+        if cid.lower() == q or str(prof.get("name", "")).strip().lower() == q:
+            return prof
+        aliases = [str(a).strip().lower() for a in prof.get("aliases", [])]
+        if q in aliases:
+            return prof
+    available = ", ".join(f"{cid}({p.get('name', cid)})" for cid, p in chars.items())
+    raise ValueError(f"未找到角色 '{character_query}'。当前可用角色: {available}")
+
+
+def resolve_outfit_layer(
+    char_profile: Dict[str, Any],
+    outfits: Dict[str, Dict[str, Any]],
+    outfit_id: Optional[str] = None,
+    custom_outfit: str = "",
+) -> Tuple[str, str]:
+    if custom_outfit and custom_outfit.strip():
+        return "custom", custom_outfit.strip()
+    target_oid = (outfit_id or char_profile.get("default_outfit") or "softgirl_sailor").strip()
+    if target_oid in outfits:
+        o = outfits[target_oid]
+        return str(o.get("id", target_oid)), str(o["outfit_layer"])
+    for oid, o in outfits.items():
+        if str(o.get("name", "")).strip().lower() == target_oid.lower():
+            return oid, str(o["outfit_layer"])
+    available = ", ".join(f"{oid}({o.get('name', oid)})" for oid, o in outfits.items())
+    raise ValueError(f"未找到服装预设 '{target_oid}'。当前可用服装: {available}")
+
+
+def save_character_to_file(
+    char_id: str,
+    name: str,
+    identity_layer: str,
+    forbidden_tags: str = "",
+    default_outfit: str = "softgirl_sailor",
+    aliases: Sequence[str] = (),
+    notes: str = "",
+    profiles_file: Path = DEFAULT_PROFILES_PATH,
+) -> Path:
+    check_forbidden_body_age_only(identity_layer, "角色身份层")
+    if forbidden_tags:
+        check_forbidden_body_age_only(forbidden_tags, "角色专属负向")
+    data: Dict[str, Any] = {"characters": {}, "outfits": {}}
+    if profiles_file.exists():
+        data = json.loads(profiles_file.read_text(encoding="utf-8"))
+        data.setdefault("characters", {})
+        data.setdefault("outfits", {})
+    data["characters"][char_id] = {
+        "id": char_id,
+        "name": name,
+        "aliases": list(dict.fromkeys([char_id, name, *aliases])),
+        "identity_layer": identity_layer,
+        "forbidden_tags": forbidden_tags,
+        "default_outfit": default_outfit,
+        "notes": notes,
+    }
+    profiles_file.parent.mkdir(parents=True, exist_ok=True)
+    profiles_file.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return profiles_file
+
+
+def save_outfit_to_file(
+    outfit_id: str,
+    name: str,
+    outfit_layer: str,
+    profiles_file: Path = DEFAULT_PROFILES_PATH,
+) -> Path:
+    check_forbidden_body_age_only(outfit_layer, "服装层")
+    data: Dict[str, Any] = {"characters": {}, "outfits": {}}
+    if profiles_file.exists():
+        data = json.loads(profiles_file.read_text(encoding="utf-8"))
+        data.setdefault("characters", {})
+        data.setdefault("outfits", {})
+    data["outfits"][outfit_id] = {
+        "id": outfit_id,
+        "name": name,
+        "outfit_layer": outfit_layer,
+    }
+    profiles_file.parent.mkdir(parents=True, exist_ok=True)
+    profiles_file.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return profiles_file
+
+
+# ==============================================================================
+# 3. 记忆库（JSONL）：全局 + 分角色错题本与好动作库
+# ==============================================================================
+
+SEED_MEMORY_RECORDS: List[Dict[str, Any]] = [
+    {
+        "id": "M001",
+        "kind": "mistake",
+        "character": "*",
+        "category": "framing_and_posture",
+        "triggers": ["upper body"],
+        "fix": "半身改用 medium shot, from waist up；头像/特写用 close-up, portrait；涉及坐姿与腿部动作时不强套半身词，改用 sitting 空间构图词。",
+        "replacement_tags": ["medium shot", "from waist up"],
+        "reason": "铁律禁止出现 upper body，会导致半身切分僵硬且与腿部坐姿冲突。",
+        "bad_example": "upper body, sitting on bed, spread legs",
+        "good_example": "full body, sitting on bed, legs spread forward, knees raised",
+    },
+    {
+        "id": "M002",
+        "kind": "mistake",
+        "character": "*",
+        "category": "limbs_spatial",
+        "triggers": ["spread legs", "knees apart", "m-shaped legs"],
+        "require_any_companion": [
+            "knees up",
+            "knees raised",
+            "raised bent knees",
+            "bent knees",
+            "knees drawn up",
+            "feet together",
+            "feet touching",
+            "feet pressed together",
+            "toes pointing inward",
+            "toes angled inward",
+            "toes turned inward",
+        ],
+        "fix": "不要孤立写 spread legs，必须补充膝盖高度与脚部汇聚关系（如 knees raised, bent knees, feet together in front, toes pointing inward），否则容易画成平摊僵硬或走光结构。",
+        "replacement_tags": ["legs spread forward", "knees raised", "bent knees", "feet together in front"],
+        "reason": "草神式坐姿的关键是“大腿略展、双膝抬起、双脚在前方内侧靠拢”的三维三角支撑关系。",
+        "bad_example": "sitting, spread legs",
+        "good_example": "sitting on bed, legs spread forward, knees raised, bent knees, feet together in front, toes pointing inward, skirt draped between thighs",
+    },
+    {
+        "id": "M003",
+        "kind": "mistake",
+        "character": "*",
+        "category": "torso_and_support",
+        "triggers": ["leaning back", "reclining", "tilted back", "slouching back"],
+        "require_any_companion": [
+            "hand on bed",
+            "arm behind",
+            "arm extended behind",
+            "arm straight behind",
+            "supporting",
+            "hand behind",
+            "leaning on hand",
+            "bracing",
+            "for support",
+            "for balance",
+            "palm flat on",
+            "hand sinking",
+        ],
+        "fix": "后靠动作必须写出重心支撑点（如 one arm behind, hand resting on bed for support, weight shifted back），否则手臂会悬空或躯干失去重力感。",
+        "replacement_tags": ["leaning back slightly", "one arm behind", "hand resting on bed for support"],
+        "reason": "没有接触点支撑的后靠在物理上不成立，AI 会随机长出多余手指或扭曲肩膀。",
+        "bad_example": "sitting, leaning back",
+        "good_example": "sitting on bed, leaning back slightly, one arm extended behind, palm pressing into mattress for support",
+    },
+    {
+        "id": "M004",
+        "kind": "mistake",
+        "character": "*",
+        "category": "head_and_gaze",
+        "triggers": ["looking back", "from front"],
+        "conflict_pair": ["looking back", "sitting"],
+        "fix": "正面/前倾坐姿不要混用 looking back（容易脖子拧断），改为 head tilted slightly, looking at viewer 或 sidelong glance。",
+        "replacement_tags": ["head tilted slightly", "looking at viewer"],
+        "reason": "正面坐姿叠加大角度回眸会造成颈椎与肩线方向矛盾。",
+        "bad_example": "sitting, legs spread forward, looking back",
+        "good_example": "sitting on bed, legs spread forward, head tilted slightly, drowsy gaze at viewer",
+    },
+    {
+        "id": "M005",
+        "kind": "mistake",
+        "character": "char-lan",
+        "category": "limbs_spatial",
+        "triggers": ["shirt pocket", "chest pocket", "breast pocket", "pocket"],
+        "fix": "水手服禁止出现口袋词，且已在负向强抑制。",
+        "replacement_tags": [],
+        "reason": "角色“蓝”默认宽松水手服前襟必须保持整洁无口袋。",
+        "bad_example": "sailor blouse with breast pocket",
+        "good_example": "clean sailor blouse front",
+    },
+    {
+        "id": "M006",
+        "kind": "mistake",
+        "character": "char-yi",
+        "category": "global",
+        "triggers": [
+            "black hair",
+            "very long hair",
+            "low twintails",
+            "black hair ribbon",
+            "hair between eyes",
+            "half-closed eyes",
+            "tareme",
+        ],
+        "fix": "伊 (char-yi) 严禁串入蓝的七大特征词；注意 blunt bangs 属于允许例外，不按串词拦截。",
+        "replacement_tags": [],
+        "reason": "四角色外貌词硬性隔离，防止伊被染成蓝的发色/双马尾/眼型。",
+        "bad_example": "char-yi + low twintails, tareme",
+        "good_example": "char-yi + side ponytail, swept bangs",
+    },
+    {
+        "id": "G001",
+        "kind": "good_pose",
+        "character": "*",
+        "category": "limbs_spatial",
+        "keywords": ["草神", "坐姿", "膝盖", "脚靠拢", "nahida", "sitting", "bed", "knees", "feet"],
+        "tags": [
+            "legs spread forward",
+            "knees raised",
+            "bent knees",
+            "feet together in front",
+            "toes pointing inward",
+            "skirt draped naturally over thighs",
+        ],
+        "note": "草神式坐姿核心腿脚空间关系：膝盖抬高、双脚内侧在前汇拢，同时保留裙摆自然覆盖。",
+    },
+    {
+        "id": "G002",
+        "kind": "good_pose",
+        "character": "*",
+        "category": "torso_and_support",
+        "keywords": ["后靠", "撑", "床面", "重心", "支点", "lean", "support", "bed", "hand"],
+        "tags": [
+            "leaning back slightly",
+            "relaxed shoulders",
+            "one arm extended behind",
+            "hand resting on bedsheet for support",
+            "weight shifted back",
+        ],
+        "note": "单手后撑床面重心转移，避免躯干僵直。",
+    },
+    {
+        "id": "G003",
+        "kind": "good_pose",
+        "character": "char-lan",
+        "category": "head_and_gaze",
+        "keywords": ["偏头", "歪头", "半睁眼", "慵懒", "tilt", "half-closed", "drowsy", "gaze"],
+        "tags": [
+            "head tilted slightly",
+            "half-lidded gaze",
+            "looking at viewer",
+            "soft parted lips",
+        ],
+        "note": "角色“蓝”专用神态叠加：配合身份层 tareme 形成慵懒神态。",
+    },
+    {
+        "id": "G004",
+        "kind": "good_pose",
+        "character": "*",
+        "category": "framing_and_posture",
+        "keywords": ["坐", "床", "全身", "三分", "sitting", "bed", "three-quarter", "angle"],
+        "tags": [
+            "full body",
+            "sitting on bed",
+            "slightly from above",
+            "three-quarter angle",
+        ],
+        "note": "微俯角+三分斜角能把双膝抬起与后撑手臂的纵深一次拍清楚，避免正面平面化。",
+    },
+    {
+        "id": "G005",
+        "kind": "good_pose",
+        "character": "*",
+        "category": "lighting_and_atmosphere",
+        "keywords": ["光影", "窗", "柔和", "氛围", "床", "light", "window", "soft", "warm"],
+        "tags": [
+            "soft window side light",
+            "gentle shadows on crumpled bedsheet",
+            "warm indoor ambiance",
+            "subtle depth of field",
+        ],
+        "note": "利用床单褶皱投影和侧逆光增强立体支撑感。",
+    },
+    {
+        "id": "G006",
+        "kind": "good_pose",
+        "character": "*",
+        "category": "framing_and_posture",
+        "keywords": ["半身", "腰以上", "waist", "medium"],
+        "tags": ["medium shot", "from waist up"],
+        "note": "铁律合规半身构图词（替代 forbidden upper body）。",
+    },
+    {
+        "id": "G007",
+        "kind": "good_pose",
+        "character": "*",
+        "category": "framing_and_posture",
+        "keywords": ["头像", "特写", "脸", "closeup", "portrait", "headshot"],
+        "tags": ["close-up", "portrait"],
+        "note": "铁律合规头像/特写构图词。",
+    },
+]
+
+
+class MemoryBank:
+    """本地 JSONL 错题与好动作记忆库（支持全局 `*` 与指定角色过滤）。"""
+
+    def __init__(self, path: Path = DEFAULT_MEMORY_PATH, auto_seed: bool = True):
+        self.path = Path(path)
+        self.records: List[Dict[str, Any]] = []
+        if auto_seed and not self.path.exists():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            for rec in SEED_MEMORY_RECORDS:
+                item = dict(rec)
+                item.setdefault("created_at", dt.datetime.now().isoformat(timespec="seconds"))
+                self.records.append(item)
+            self._save_all()
+        else:
+            self.load()
+
+    def load(self) -> None:
+        self.records = []
+        if not self.path.exists():
+            return
+        with self.path.open("r", encoding="utf-8") as f:
+            for line_no, raw in enumerate(f, start=1):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    self.records.append(json.loads(raw))
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"记忆库 JSONL 第 {line_no} 行解析失败: {exc}") from exc
+
+    def _save_all(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("w", encoding="utf-8") as f:
+            for rec in self.records:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def append(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        record = dict(record)
+        record.setdefault("character", "*")
+        if not record.get("id"):
+            prefix = "M" if record.get("kind") == "mistake" else "G"
+            existing_nums = []
+            for r in self.records:
+                rid = str(r.get("id", ""))
+                if rid.startswith(prefix) and rid[1:].isdigit():
+                    existing_nums.append(int(rid[1:]))
+            next_num = (max(existing_nums) + 1) if existing_nums else 1
+            record["id"] = f"{prefix}{next_num:03d}"
+        record.setdefault("created_at", dt.datetime.now().isoformat(timespec="seconds"))
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        self.records.append(record)
+        return record
+
+    @staticmethod
+    def _matches_character(rec: Dict[str, Any], char_profile: Optional[Dict[str, Any]]) -> bool:
+        rec_char = str(rec.get("character", "*")).strip().lower()
+        if rec_char in ("", "*", "global", "all"):
+            return True
+        if not char_profile:
+            return False
+        candidates = {str(char_profile.get("id", "")).strip().lower(), str(char_profile.get("name", "")).strip().lower()}
+        for a in char_profile.get("aliases", []):
+            candidates.add(str(a).strip().lower())
+        return rec_char in candidates
+
+    def mistakes(self, char_profile: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        return [
+            r
+            for r in self.records
+            if r.get("kind") == "mistake" and (char_profile is None or self._matches_character(r, char_profile))
+        ]
+
+    def good_poses(self, char_profile: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        return [
+            r
+            for r in self.records
+            if r.get("kind") == "good_pose" and (char_profile is None or self._matches_character(r, char_profile))
+        ]
+
+    def match_good_poses(
+        self,
+        query_text: str,
+        char_profile: Optional[Dict[str, Any]] = None,
+        category: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        q = query_text.lower()
+        scored: List[Tuple[int, Dict[str, Any]]] = []
+        for rec in self.good_poses(char_profile=char_profile):
+            if category and rec.get("category") != category:
+                continue
+            kws = [str(k).lower() for k in rec.get("keywords", [])]
+            score = sum(1 for k in kws if k in q)
+            if str(rec.get("character", "*")).strip() not in ("", "*", "global", "all"):
+                score += 1
+            if score > 0:
+                scored.append((score, rec))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [item[1] for item in scored]
+
+
+# ==============================================================================
+# 4. 提示词拆解、标准化、角色防串词检测与铁律审计引擎
+# ==============================================================================
+
+def split_tags(prompt_text: str) -> List[str]:
+    if not prompt_text:
+        return []
+    parts = [p.strip() for p in prompt_text.split(",")]
+    return [p for p in parts if p]
+
+
+def strip_weight(tag: str) -> str:
+    t = tag.strip()
+    while t.startswith("(") and t.endswith(")"):
+        t = t[1:-1].strip()
+    t = re.sub(r":\s*[0-9]+(?:\.[0-9]+)?$", "", t).strip()
+    return t.lower()
+
+
+def deduplicate_tags(tags: Sequence[str]) -> List[str]:
+    seen = set()
+    out: List[str] = []
+    for t in tags:
+        clean = t.strip()
+        if not clean:
+            continue
+        key = strip_weight(clean)
+        if key not in seen:
+            seen.add(key)
+            out.append(clean)
+    return out
+
+
+def check_forbidden_body_age_only(text: str, label: str) -> None:
+    """校验身份层或服装层不得写入体型/骨架/年龄词。"""
+    cores = " , ".join(strip_weight(t) for t in split_tags(text))
+    for pattern, desc in FORBIDDEN_BODY_AGE_PATTERNS:
+        m = re.search(pattern, cores, flags=re.IGNORECASE)
+        if m:
+            raise ValueError(f"{label}违反铁律一：出现禁止词汇 '{m.group(0)}'（{desc}）。")
+
+
+def collect_cross_character_conflicts(
+    char_profile: Dict[str, Any],
+    all_chars: Dict[str, Dict[str, Any]],
+) -> Tuple[set[str], set[str]]:
+    """
+    收集当前角色严禁出现的跨角色冲突词：
+    1. 当前角色自身的 forbidden_tags
+    2. 其他角色的 exclusive_traits（排除当前角色允许重合的例外词，例如 char-yi 允许 blunt bangs）
+    """
+    active_id = str(char_profile.get("id", ""))
+    forbidden_cores = {strip_weight(t) for t in split_tags(str(char_profile.get("forbidden_tags", "")))}
+    active_identity_cores = {strip_weight(t) for t in split_tags(str(char_profile.get("identity_layer", "")))}
+
+    other_exclusive: set[str] = set()
+    for other_id, other_prof in all_chars.items():
+        if other_id == active_id:
+            continue
+        allowed_exceptions = {
+            strip_weight(x)
+            for x in other_prof.get("allowed_overlap_with", {}).get(active_id, [])
+        }
+        # 也检查当前角色声明的允许例外
+        allowed_exceptions |= {
+            strip_weight(x)
+            for x in char_profile.get("allowed_overlap_with", {}).get(other_id, [])
+        }
+        # 若伊允许 blunt bangs 作为全局变量例外
+        if active_id == "char-yi":
+            allowed_exceptions.add("blunt bangs")
+
+        for tr in other_prof.get("exclusive_traits", []):
+            tr_core = strip_weight(tr)
+            if tr_core in allowed_exceptions or tr_core in active_identity_cores:
+                continue
+            other_exclusive.add(tr_core)
+
+    return forbidden_cores, other_exclusive
+
+
+@dataclass
+class AuditIssue:
+    severity: str  # "ERROR" | "WARN"
+    rule_id: str
+    message: str
+    suggestion: str = ""
+
+
+@dataclass
+class AuditReport:
+    passed: bool
+    issues: List[AuditIssue] = field(default_factory=list)
+    normalized_pose_tags: List[str] = field(default_factory=list)
+
+    def format_text(self) -> str:
+        status = "PASS（通过）" if self.passed else "FAIL（拦截）"
+        lines = [f"[提示词审计结果] {status}"]
+        if not self.issues:
+            lines.append("  - 未发现违反铁律、跨角色串词或历史错题的项。")
+        for iss in self.issues:
+            lines.append(f"  - [{iss.severity}][{iss.rule_id}] {iss.message}")
+            if iss.suggestion:
+                lines.append(f"    -> 建议: {iss.suggestion}")
+        return "\n".join(lines)
+
+
+def audit_pose_and_extras(
+    pose_prompt: str,
+    memory: MemoryBank,
+    char_profile: Optional[Dict[str, Any]] = None,
+    all_chars: Optional[Dict[str, Dict[str, Any]]] = None,
+    outfit_layer: str = "",
+    extra_negative: str = "",
+) -> AuditReport:
+    """
+    严格审计：
+    1. 铁律一：正负向禁止新增体型/骨架/年龄词（严禁读取/拼接内置体型段）
+    2. 铁律二：禁止出现 upper body
+    3. 角色防串词检查：检查姿态层/服装层是否误带入当前角色的 forbiddenTags 或其他角色专属特征（blunt bangs 在 char-yi 例外）
+    4. 记忆库防复发：对照全局 `*` 与指定角色的 JSONL mistakes 检查
+    """
+    issues: List[AuditIssue] = []
+    pose_tags = split_tags(pose_prompt)
+    neg_tags = split_tags(extra_negative)
+
+    pose_cores = [strip_weight(t) for t in pose_tags]
+    neg_cores = [strip_weight(t) for t in neg_tags]
+    pose_joined = " , ".join(pose_cores)
+    neg_joined = " , ".join(neg_cores)
+
+    # 铁律二：禁止 upper body
+    for t_raw, t_core in zip(pose_tags, pose_cores):
+        if "upper body" in t_core:
+            issues.append(
+                AuditIssue(
+                    severity="ERROR",
+                    rule_id="RULE_NO_UPPER_BODY",
+                    message=f"发现违禁构图词 '{t_raw}'（严禁写 upper body）。",
+                    suggestion="半身改用 'medium shot, from waist up'；头像用 'close-up, portrait'；坐姿含腿部时明确 sitting 空间词。",
+                )
+            )
+
+    # 铁律一：正负向禁止新增体型、骨架、年龄词
+    identity_joined = " , ".join(strip_weight(t) for t in split_tags(char_profile.get("identity_layer", ""))) if char_profile else ""
+    outfit_joined = " , ".join(strip_weight(t) for t in split_tags(outfit_layer)) if outfit_layer else ""
+    for label, text in [
+        ("角色身份层", identity_joined),
+        ("服装层", outfit_joined),
+        ("正向姿态层", pose_joined),
+        ("额外负向词", neg_joined),
+    ]:
+        if not text:
+            continue
+        for pattern, desc in FORBIDDEN_BODY_AGE_PATTERNS:
+            for match in re.finditer(pattern, text, flags=re.IGNORECASE):
+                issues.append(
+                    AuditIssue(
+                        severity="ERROR",
+                        rule_id="RULE_NO_BODY_AGE_TAGS",
+                        message=f"{label}中出现禁止新增词 '{match.group(0)}'（{desc}）。",
+                        suggestion="移除所有体型、骨架、身高、胸围、年龄词；内置体型段由系统隔离管理，不可读取或写入提示词。",
+                    )
+                )
+
+    # 角色防串词检查
+    if char_profile and all_chars:
+        forb_set, other_excl = collect_cross_character_conflicts(char_profile, all_chars)
+        check_targets = pose_cores + [strip_weight(t) for t in split_tags(outfit_layer)]
+        for core in check_targets:
+            if not core:
+                continue
+            if char_profile.get("id") == "char-yi" and core == "blunt bangs":
+                continue
+            if core in forb_set or any(re.search(rf"\b{re.escape(f)}\b", core) for f in forb_set if f):
+                issues.append(
+                    AuditIssue(
+                        severity="ERROR",
+                        rule_id="RULE_CHAR_FORBIDDEN_TAG",
+                        message=f"在角色 '{char_profile['name']}({char_profile['id']})' 的提示词中误带入该角色专属负向禁用词 '{core}'。",
+                        suggestion="立即移除其他角色的专属特征词，防止角色外貌串词。",
+                    )
+                )
+            elif core in other_excl:
+                issues.append(
+                    AuditIssue(
+                        severity="ERROR",
+                        rule_id="RULE_CROSS_CHAR_TRAIT",
+                        message=f"在角色 '{char_profile['name']}({char_profile['id']})' 中检测到其他角色的硬性互斥外貌词 '{core}'。",
+                        suggestion="四角色外貌词严禁互串，请移除该外貌词。",
+                    )
+                )
+
+    # 对照 JSONL 错题记忆库（全局 + 当前角色）
+    for m in memory.mistakes(char_profile=char_profile):
+        mid = str(m.get("id", "M?"))
+        scope = str(m.get("character", "*"))
+        triggers = [str(x).lower() for x in m.get("triggers", [])]
+        fix = str(m.get("fix", ""))
+        reason = str(m.get("reason", ""))
+
+        conflict_pair = [str(x).lower() for x in m.get("conflict_pair", [])]
+        if len(conflict_pair) >= 2:
+            if all(any(cp in c for c in pose_cores) for cp in conflict_pair):
+                issues.append(
+                    AuditIssue(
+                        severity="ERROR",
+                        rule_id=f"MEMORY_{mid}({scope})",
+                        message=f"触发历史错题冲突组合 {conflict_pair}：{reason}",
+                        suggestion=fix,
+                    )
+                )
+            continue
+
+        hit_triggers = [trg for trg in triggers if any(trg in c for c in pose_cores)]
+        if not hit_triggers:
+            continue
+
+        # char-yi 允许 blunt bangs 例外
+        if char_profile and char_profile.get("id") == "char-yi" and hit_triggers == ["blunt bangs"]:
+            continue
+
+        companions = [str(x).lower() for x in m.get("require_any_companion", [])]
+        if companions:
+            has_companion = any(comp in c for comp in companions for c in pose_cores)
+            if not has_companion:
+                issues.append(
+                    AuditIssue(
+                        severity="WARN",
+                        rule_id=f"MEMORY_{mid}({scope})",
+                        message=f"命中错题防复发项 {hit_triggers}，但缺少空间/支撑伴随词（需包含其一: {companions[:5]}...）。原因: {reason}",
+                        suggestion=fix,
+                    )
+                )
+        else:
+            sev = (
+                "ERROR"
+                if ("upper body" in hit_triggers or "pocket" in "".join(hit_triggers) or scope != "*")
+                else "WARN"
+            )
+            issues.append(
+                AuditIssue(
+                    severity=sev,
+                    rule_id=f"MEMORY_{mid}({scope})",
+                    message=f"命中历史错题词 {hit_triggers}：{reason}",
+                    suggestion=fix,
+                )
+            )
+
+    passed = not any(i.severity == "ERROR" for i in issues)
+    return AuditReport(passed=passed, issues=issues, normalized_pose_tags=deduplicate_tags(pose_tags))
+
+
+def assemble_full_prompt(
+    identity_layer: str,
+    outfit_layer: str,
+    pose_layer: str,
+    forbidden_tags: str = "",
+) -> Tuple[str, str]:
+    """
+    严格按四层结构组装正向提示词，并自动把当前角色的专属 forbiddenTags 合并进固定负向。
+    严禁读取或拼接任何内置体型段。
+    """
+    pose_clean = ", ".join(deduplicate_tags(split_tags(pose_layer)))
+    positive = ", ".join(
+        [
+            QUALITY_PREFIX,
+            identity_layer.strip(),
+            outfit_layer.strip(),
+            pose_clean,
+        ]
+    )
+    neg_base = split_tags(NEGATIVE_FIXED)
+    neg_forb = split_tags(forbidden_tags)
+    negative = ", ".join(deduplicate_tags(neg_base + neg_forb))
+    return positive, negative
+
+
+# ==============================================================================
+# 5. 五维度灵活拆解与多候选动作生成引擎
+# ==============================================================================
+
+@dataclass
+class PoseDimensions:
+    framing_and_posture: List[str] = field(default_factory=list)
+    torso_and_support: List[str] = field(default_factory=list)
+    head_and_gaze: List[str] = field(default_factory=list)
+    limbs_and_spatial: List[str] = field(default_factory=list)
+    lighting_and_atmosphere: List[str] = field(default_factory=list)
+
+    def to_tags(self) -> List[str]:
+        combined = (
+            self.framing_and_posture
+            + self.torso_and_support
+            + self.head_and_gaze
+            + self.limbs_and_spatial
+            + self.lighting_and_atmosphere
+        )
+        return deduplicate_tags(combined)
+
+    def as_dict(self) -> Dict[str, List[str]]:
+        return {
+            "1_镜头与坐姿范围": self.framing_and_posture,
+            "2_躯干与重心支撑": self.torso_and_support,
+            "3_头部与视线神态": self.head_and_gaze,
+            "4_手脚与肢体空间关系": self.limbs_and_spatial,
+            "5_光影与环境氛围": self.lighting_and_atmosphere,
+        }
+
+
+def _contains_any(text: str, keywords: Sequence[str]) -> bool:
+    t = text.lower()
+    return any(k.lower() in t for k in keywords)
+
+
+def _sanitize_scraped_tags(
+    raw_tags: str,
+    memory: MemoryBank,
+    char_profile: Dict[str, Any],
+    all_chars: Dict[str, Dict[str, Any]],
+    outfit_layer: str,
+) -> Tuple[List[str], List[str]]:
+    notes: List[str] = []
+    kept: List[str] = []
+
+    fixed_layer_cores = {
+        strip_weight(t)
+        for t in (split_tags(char_profile["identity_layer"]) + split_tags(outfit_layer))
+    }
+    forb_set, other_excl = collect_cross_character_conflicts(char_profile, all_chars)
+
+    generic_hair_eye_conflicts = {
+        "black hair", "blonde hair", "orange hair", "pink hair", "silver hair", "white hair",
+        "brown hair", "red hair", "blue hair", "green hair", "purple hair",
+        "yellow eyes", "blue eyes", "red eyes", "green eyes", "purple eyes", "brown eyes", "amber eyes",
+        "twintails", "low twintails", "very long low twintails", "side ponytail", "ponytail",
+        "short hair", "long hair", "very long hair", "hair ribbon", "black ribbon", "black hair ribbon",
+        "hair between eyes", "tareme", "half-closed eyes",
+    }
+
+    mistake_direct_blocks = set()
+    for m in memory.mistakes(char_profile=char_profile):
+        if not m.get("require_any_companion") and not m.get("conflict_pair"):
+            for trg in m.get("triggers", []):
+                mistake_direct_blocks.add(str(trg).lower())
+
+    for tag in split_tags(raw_tags):
+        core = strip_weight(tag)
+        if "upper body" in core:
+            notes.append(f"已拦截抓取词 '{tag}'（铁律禁止 upper body，将根据姿势自动选择构图词）。")
+            continue
+        if char_profile.get("id") == "char-yi" and core == "blunt bangs":
+            kept.append(tag)
+            continue
+        if core in forb_set or core in other_excl:
+            notes.append(f"已按角色防串词规则剔除冲突特征 '{tag}'（禁止带入其他角色特征到 '{char_profile['name']}'）。")
+            continue
+        if core in fixed_layer_cores or core in generic_hair_eye_conflicts:
+            notes.append(f"已忽略外貌/服装词 '{tag}'（由当前角色档案 '{char_profile['name']}' 与选定服装层接管）。")
+            continue
+        body_hit = False
+        for pat, desc in FORBIDDEN_BODY_AGE_PATTERNS:
+            if re.search(pat, core, flags=re.IGNORECASE):
+                notes.append(f"已剔除体型/年龄词 '{tag}'（{desc}）。")
+                body_hit = True
+                break
+        if body_hit:
+            continue
+        if any(blk in core for blk in mistake_direct_blocks):
+            notes.append(f"已按错题库拦截 '{tag}'。")
+            continue
+        if core in ("spread legs", "knees apart", "m-shaped legs"):
+            notes.append(f"已将孤立抓取词 '{tag}' 升级为结构化腿膝脚空间组合，防止平面僵硬。")
+            continue
+        kept.append(tag)
+    return deduplicate_tags(kept), notes
+
+
+def _classify_external_tags(tags: Sequence[str]) -> PoseDimensions:
+    dims = PoseDimensions()
+    for t in tags:
+        c = strip_weight(t)
+        if any(k in c for k in ["shot", "portrait", "close-up", "full body", "cowboy", "angle", "view", "sitting", "kneeling", "lying", "standing", "bed", "chair", "floor"]):
+            dims.framing_and_posture.append(t)
+        elif any(k in c for k in ["lean", "back", "arch", "torso", "shoulder", "support", "brac", "weight", "slouch", "posture"]):
+            dims.torso_and_support.append(t)
+        elif any(k in c for k in ["head", "tilt", "look", "gaze", "eye", "lips", "expression", "smile", "blush", "drowsy", "bangs"]):
+            dims.head_and_gaze.append(t)
+        elif any(k in c for k in ["leg", "knee", "foot", "feet", "toe", "hand", "arm", "finger", "lap", "thigh", "skirt", "pose"]):
+            dims.limbs_and_spatial.append(t)
+        else:
+            dims.lighting_and_atmosphere.append(t)
+    return dims
+
+
+def generate_pose_candidates(
+    demand: str,
+    scraped_tags: str,
+    memory: MemoryBank,
+    char_profile: Dict[str, Any],
+    all_chars: Dict[str, Dict[str, Any]],
+    outfit_name: str,
+    outfit_layer: str,
+    framing_mode: str = "auto",
+    count: int = 4,
+) -> Dict[str, Any]:
+    cleaned_external, sanitize_notes = _sanitize_scraped_tags(
+        scraped_tags, memory, char_profile, all_chars, outfit_layer
+    )
+    ext_dims = _classify_external_tags(cleaned_external)
+    combined_query = f"{demand} {' '.join(cleaned_external)}".strip()
+    matched_goods = memory.match_good_poses(combined_query, char_profile=char_profile)
+
+    has_sitting = _contains_any(combined_query, ["坐", "sitting", "sit", "床", "bed", "椅", "chair", "地板", "floor"])
+    has_nahida_legs = _contains_any(combined_query, ["草神", "nahida", "张开", "spread", "膝", "knee", "靠拢", "feet together", "inward"])
+    has_lean_support = _contains_any(combined_query, ["后靠", "撑", "重心", "床面", "lean", "support", "bracing", "arm behind"])
+    has_head_tilt_drowsy = _contains_any(combined_query, ["偏", "歪", "半睁", "慵懒", "tilt", "half-closed", "drowsy", "sleepy"])
+    has_closeup = framing_mode == "closeup" or (
+        framing_mode == "auto"
+        and _contains_any(combined_query, ["头像", "特写", "大头", "close-up", "portrait", "headshot"])
+        and not has_sitting
+    )
+    has_waist_up = framing_mode == "waist" or (
+        framing_mode == "auto"
+        and _contains_any(combined_query, ["半身", "腰", "waist up", "medium shot"])
+        and not has_sitting
+        and not has_nahida_legs
+    )
+    on_bed = _contains_any(combined_query, ["床", "bed", "mattress", "sheet", "pillow"])
+
+    surface_loc = "on bed" if on_bed else "on cushioned seat"
+    surface_noun = "bedsheet" if on_bed else "surface"
+
+    if has_closeup:
+        base_framing = ["close-up", "portrait"]
+    elif has_waist_up and not (has_sitting and has_nahida_legs):
+        base_framing = ["medium shot", "from waist up"]
+    elif has_sitting:
+        base_framing = ["full body", f"sitting {surface_loc}"] if has_nahida_legs else ["three-quarter shot", f"sitting {surface_loc}"]
+    else:
+        base_framing = ["medium shot", "from waist up"]
+
+    if has_lean_support or (has_sitting and has_nahida_legs):
+        base_torso = [
+            "leaning back slightly",
+            "one arm extended behind",
+            f"palm resting on {surface_noun} for support",
+            "weight shifted back onto supporting arm",
+        ]
+    elif has_sitting:
+        base_torso = ["relaxed upright torso", "slight natural curve in spine", "calm posture"]
+    else:
+        base_torso = ["relaxed shoulders", "natural torso twist", "comfortable stance"]
+
+    if has_head_tilt_drowsy or has_nahida_legs:
+        base_head = ["head tilted slightly", "drowsy gaze", "looking at viewer", "soft relaxed expression"]
+    else:
+        base_head = ["head tilted gently", "looking at viewer", "serene expression"]
+
+    if has_nahida_legs:
+        base_limbs = [
+            "legs spread forward",
+            "knees raised",
+            "bent knees",
+            "feet together in front",
+            "toes pointing inward",
+            "skirt draped naturally between thighs",
+            "free hand resting lightly near thigh",
+        ]
+    elif has_sitting:
+        base_limbs = [
+            "knees bent naturally",
+            "relaxed ankles",
+            "hands resting lightly on lap",
+            "neat skirt folds",
+        ]
+    elif has_closeup:
+        base_limbs = ["shoulders softly framed", "natural neck line"]
+    else:
+        base_limbs = ["relaxed arms", "fingers loosely curled", "natural sleeve drape"]
+
+    base_lighting = [
+        "soft window side light",
+        "gentle ambient shadows",
+        "warm serene atmosphere",
+        "subtle depth of field",
+    ]
+
+    def merge_ext(base: List[str], ext: List[str]) -> List[str]:
+        return deduplicate_tags(list(base) + list(ext))
+
+    strategies: List[Tuple[str, str, PoseDimensions]] = []
+
+    dims_a = PoseDimensions(
+        framing_and_posture=merge_ext(base_framing + (["eye-level slightly high angle"] if has_sitting else []), ext_dims.framing_and_posture),
+        torso_and_support=merge_ext(base_torso, ext_dims.torso_and_support),
+        head_and_gaze=merge_ext(base_head, ext_dims.head_and_gaze),
+        limbs_and_spatial=merge_ext(base_limbs, ext_dims.limbs_and_spatial),
+        lighting_and_atmosphere=merge_ext(base_lighting, ext_dims.lighting_and_atmosphere),
+    )
+    strategies.append(("A_重心与几何忠实重构", "明确支点手、胯部着地、抬膝高度与双脚前聚，解决悬空和扁平僵硬。", dims_a))
+
+    b_framing = (
+        ["full body", f"sitting {surface_loc}", "slightly from above", "three-quarter angle"]
+        if has_sitting and not has_closeup
+        else base_framing + ["three-quarter angle"]
+    )
+    b_limbs = (
+        [
+            "legs spread forward",
+            "one knee raised slightly higher",
+            "bent knees",
+            "feet touching at front",
+            "toes angled inward",
+            "skirt draped over thighs",
+            "free hand resting on mattress beside knee",
+        ]
+        if has_nahida_legs
+        else list(base_limbs) + ["asymmetric hand placement"]
+    )
+    dims_b = PoseDimensions(
+        framing_and_posture=merge_ext(b_framing, ext_dims.framing_and_posture),
+        torso_and_support=merge_ext(
+            ["leaning back at a gentle angle", "torso turned slightly", f"one arm behind bracing weight on {surface_noun}"]
+            if (has_lean_support or has_sitting)
+            else base_torso + ["slight shoulder turn"],
+            ext_dims.torso_and_support,
+        ),
+        head_and_gaze=merge_ext(["head tilted to side", "half-lidded gaze toward camera", "soft parted lips"], ext_dims.head_and_gaze),
+        limbs_and_spatial=merge_ext(b_limbs, ext_dims.limbs_and_spatial),
+        lighting_and_atmosphere=merge_ext(
+            ["soft directional daylight", "crumpled bedsheet folds" if on_bed else "soft surface shadows", "gentle rim light"],
+            ext_dims.lighting_and_atmosphere,
+        ),
+    )
+    strategies.append(("B_微俯三分斜角透视", "用微俯角+三分斜角打破左右对称僵硬，膝盖一高一低增加自然立体感。", dims_b))
+
+    c_limbs = (
+        [
+            "legs loosely parted forward",
+            "raised bent knees",
+            "ankles relaxed",
+            "feet resting together in front",
+            "skirt settled over thighs",
+            "free hand resting casually beside hip",
+        ]
+        if has_nahida_legs
+        else list(base_limbs) + ["fingers lightly resting near collar"]
+    )
+    dims_c = PoseDimensions(
+        framing_and_posture=merge_ext(base_framing + (["intimate candid framing"] if not has_closeup else []), ext_dims.framing_and_posture),
+        torso_and_support=merge_ext(
+            ["slouching back comfortably", "relaxed shoulders", "supporting arm tucked behind back", f"hand sinking slightly into {surface_noun}"]
+            if (has_lean_support or has_sitting)
+            else ["relaxed shoulders", "gentle sway in posture"],
+            ext_dims.torso_and_support,
+        ),
+        head_and_gaze=merge_ext(["head tilted gently", "sleepy sidelong glance", "looking at viewer through bangs"], ext_dims.head_and_gaze),
+        limbs_and_spatial=merge_ext(c_limbs, ext_dims.limbs_and_spatial),
+        lighting_and_atmosphere=merge_ext(["warm afternoon window glow", "soft bounce light", "quiet lazy mood"], ext_dims.lighting_and_atmosphere),
+    )
+    strategies.append(("C_慵懒松弛呼吸感", "增加手掌压陷接触面、微含胸松弛肩线与非对称手部放置，减少木偶感。", dims_c))
+
+    d_framing = (
+        ["full body", f"sitting {surface_loc}", "low-angle front three-quarter view"]
+        if (has_sitting and has_nahida_legs)
+        else base_framing + ["dynamic subtle angle"]
+    )
+    d_limbs = (
+        [
+            "knees drawn up slightly",
+            "legs angled apart",
+            "bent knees",
+            "inner edges of feet pressed together",
+            "toes turned inward",
+            "skirt resting over lap",
+            "free hand resting casually on ankle",
+        ]
+        if has_nahida_legs
+        else base_limbs
+    )
+    dims_d = PoseDimensions(
+        framing_and_posture=merge_ext(d_framing, ext_dims.framing_and_posture),
+        torso_and_support=merge_ext(
+            ["leaning back slightly", "chest relaxed", "one arm straight behind for balance", f"palm flat on {surface_noun}"]
+            if (has_lean_support or has_sitting)
+            else base_torso,
+            ext_dims.torso_and_support,
+        ),
+        head_and_gaze=merge_ext(["chin lowered slightly", "head tilted", "calm drowsy gaze at viewer"], ext_dims.head_and_gaze),
+        limbs_and_spatial=merge_ext(d_limbs, ext_dims.limbs_and_spatial),
+        lighting_and_atmosphere=merge_ext(["cool twilight blue ambient", "soft warm bedside rim light", "gentle fabric shadows", "shallow depth of field"], ext_dims.lighting_and_atmosphere),
+    )
+    strategies.append(("D_纵深光影氛围版", "利用低机位前三分视角拉出脚尖-膝盖-后撑手掌的纵深层次，并用冷暖对比光定调。", dims_d))
+
+    forbidden_tags = str(char_profile.get("forbidden_tags", ""))
+    candidates = []
+    for idx, (title, rationale, dims) in enumerate(strategies[: max(1, count)], start=1):
+        pose_layer = ", ".join(dims.to_tags())
+        report = audit_pose_and_extras(
+            pose_layer,
+            memory,
+            char_profile=char_profile,
+            all_chars=all_chars,
+            outfit_layer=outfit_layer,
+        )
+        full_pos, full_neg = assemble_full_prompt(
+            identity_layer=char_profile["identity_layer"],
+            outfit_layer=outfit_layer,
+            pose_layer=pose_layer,
+            forbidden_tags=forbidden_tags,
+        )
+        candidates.append(
+            {
+                "index": idx,
+                "title": title,
+                "rationale": rationale,
+                "dimensions": dims.as_dict(),
+                "pose_layer": pose_layer,
+                "positive_prompt": full_pos,
+                "negative_prompt": full_neg,
+                "audit_passed": report.passed,
+                "audit_issues": [
+                    {"severity": i.severity, "rule_id": i.rule_id, "message": i.message, "suggestion": i.suggestion}
+                    for i in report.issues
+                ],
+            }
+        )
+
+    return {
+        "character": {
+            "id": char_profile["id"],
+            "name": char_profile["name"],
+            "source": char_profile.get("source", "builtin"),
+            "forbidden_tags": forbidden_tags,
+        },
+        "outfit": {"id": outfit_name, "outfit_layer": outfit_layer},
+        "demand": demand,
+        "scraped_tags_raw": scraped_tags,
+        "sanitize_notes": sanitize_notes,
+        "matched_good_poses": [
+            {
+                "id": g.get("id"),
+                "character": g.get("character", "*"),
+                "category": g.get("category"),
+                "tags": g.get("tags"),
+                "note": g.get("note"),
+            }
+            for g in matched_goods[:5]
+        ],
+        "candidates": candidates,
+    }
+
+
+# ==============================================================================
+# 6. ComfyUI Prompt API 图 + UI Workflow 双结构构建
+# ==============================================================================
+
+def build_comfyui_payload(
+    positive_prompt: str,
+    negative_prompt: str = NEGATIVE_FIXED,
+    seed: Optional[int] = None,
+    filename_prefix: str = "flex_softgirl",
+) -> Tuple[Dict[str, Any], Dict[str, Any], int]:
+    actual_seed = int(seed if seed is not None else random.randint(1, 2**31 - 1))
+    lora1, lora2, lora3 = FIXED_LORAS
+
+    api_prompt: Dict[str, Any] = {
+        "1": {
+            "class_type": "UNETLoader",
+            "inputs": {
+                "unet_name": FIXED_MODELS["unet_name"],
+                "weight_dtype": FIXED_MODELS["unet_weight_dtype"],
+            },
+        },
+        "2": {
+            "class_type": "CLIPLoader",
+            "inputs": {
+                "clip_name": FIXED_MODELS["clip_name"],
+                "type": FIXED_MODELS["clip_type"],
+            },
+        },
+        "3": {
+            "class_type": "VAELoader",
+            "inputs": {
+                "vae_name": FIXED_MODELS["vae_name"],
+            },
+        },
+        "4": {
+            "class_type": "LoraLoader",
+            "inputs": {
+                "lora_name": lora1["lora_name"],
+                "strength_model": lora1["strength_model"],
+                "strength_clip": lora1["strength_clip"],
+                "model": ["1", 0],
+                "clip": ["2", 0],
+            },
+        },
+        "5": {
+            "class_type": "LoraLoader",
+            "inputs": {
+                "lora_name": lora2["lora_name"],
+                "strength_model": lora2["strength_model"],
+                "strength_clip": lora2["strength_clip"],
+                "model": ["4", 0],
+                "clip": ["4", 1],
+            },
+        },
+        "6": {
+            "class_type": "LoraLoader",
+            "inputs": {
+                "lora_name": lora3["lora_name"],
+                "strength_model": lora3["strength_model"],
+                "strength_clip": lora3["strength_clip"],
+                "model": ["5", 0],
+                "clip": ["5", 1],
+            },
+        },
+        "7": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {
+                "text": positive_prompt,
+                "clip": ["6", 1],
+            },
+        },
+        "8": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {
+                "text": negative_prompt,
+                "clip": ["6", 1],
+            },
+        },
+        "9": {
+            "class_type": "EmptyLatentImage",
+            "inputs": {
+                "width": FIXED_LATENT["width"],
+                "height": FIXED_LATENT["height"],
+                "batch_size": FIXED_LATENT["batch_size"],
+            },
+        },
+        "10": {
+            "class_type": "KSampler",
+            "inputs": {
+                "seed": actual_seed,
+                "steps": FIXED_SAMPLER["steps"],
+                "cfg": FIXED_SAMPLER["cfg"],
+                "sampler_name": FIXED_SAMPLER["sampler_name"],
+                "scheduler": FIXED_SAMPLER["scheduler"],
+                "denoise": FIXED_SAMPLER["denoise"],
+                "model": ["6", 0],
+                "positive": ["7", 0],
+                "negative": ["8", 0],
+                "latent_image": ["9", 0],
+            },
+        },
+        "11": {
+            "class_type": "VAEDecode",
+            "inputs": {
+                "samples": ["10", 0],
+                "vae": ["3", 0],
+            },
+        },
+        "12": {
+            "class_type": "SaveImage",
+            "inputs": {
+                "filename_prefix": filename_prefix,
+                "images": ["11", 0],
+            },
+        },
+    }
+
+    links = [
+        [1, 1, 0, 4, 0, "MODEL"],
+        [2, 2, 0, 4, 1, "CLIP"],
+        [3, 4, 0, 5, 0, "MODEL"],
+        [4, 4, 1, 5, 1, "CLIP"],
+        [5, 5, 0, 6, 0, "MODEL"],
+        [6, 5, 1, 6, 1, "CLIP"],
+        [7, 6, 1, 7, 0, "CLIP"],
+        [8, 6, 1, 8, 0, "CLIP"],
+        [9, 6, 0, 10, 0, "MODEL"],
+        [10, 7, 0, 10, 1, "CONDITIONING"],
+        [11, 8, 0, 10, 2, "CONDITIONING"],
+        [12, 9, 0, 10, 3, "LATENT"],
+        [13, 10, 0, 11, 0, "LATENT"],
+        [14, 3, 0, 11, 1, "VAE"],
+        [15, 11, 0, 12, 0, "IMAGE"],
+    ]
+
+    nodes = [
+        {
+            "id": 1, "type": "UNETLoader", "pos": [40, 40], "size": [320, 82],
+            "flags": {}, "order": 0, "mode": 0,
+            "outputs": [{"name": "MODEL", "type": "MODEL", "links": [1], "slot_index": 0}],
+            "properties": {"Node name for S&R": "UNETLoader"},
+            "widgets_values": [FIXED_MODELS["unet_name"], FIXED_MODELS["unet_weight_dtype"]],
+        },
+        {
+            "id": 2, "type": "CLIPLoader", "pos": [40, 170], "size": [320, 82],
+            "flags": {}, "order": 1, "mode": 0,
+            "outputs": [{"name": "CLIP", "type": "CLIP", "links": [2], "slot_index": 0}],
+            "properties": {"Node name for S&R": "CLIPLoader"},
+            "widgets_values": [FIXED_MODELS["clip_name"], FIXED_MODELS["clip_type"]],
+        },
+        {
+            "id": 3, "type": "VAELoader", "pos": [40, 300], "size": [320, 58],
+            "flags": {}, "order": 2, "mode": 0,
+            "outputs": [{"name": "VAE", "type": "VAE", "links": [14], "slot_index": 0}],
+            "properties": {"Node name for S&R": "VAELoader"},
+            "widgets_values": [FIXED_MODELS["vae_name"]],
+        },
+        {
+            "id": 4, "type": "LoraLoader", "pos": [410, 40], "size": [320, 126],
+            "flags": {}, "order": 3, "mode": 0,
+            "inputs": [{"name": "model", "type": "MODEL", "link": 1}, {"name": "clip", "type": "CLIP", "link": 2}],
+            "outputs": [{"name": "MODEL", "type": "MODEL", "links": [3], "slot_index": 0}, {"name": "CLIP", "type": "CLIP", "links": [4], "slot_index": 1}],
+            "properties": {"Node name for S&R": "LoraLoader"},
+            "widgets_values": [lora1["lora_name"], lora1["strength_model"], lora1["strength_clip"]],
+        },
+        {
+            "id": 5, "type": "LoraLoader", "pos": [770, 40], "size": [320, 126],
+            "flags": {}, "order": 4, "mode": 0,
+            "inputs": [{"name": "model", "type": "MODEL", "link": 3}, {"name": "clip", "type": "CLIP", "link": 4}],
+            "outputs": [{"name": "MODEL", "type": "MODEL", "links": [5], "slot_index": 0}, {"name": "CLIP", "type": "CLIP", "links": [6], "slot_index": 1}],
+            "properties": {"Node name for S&R": "LoraLoader"},
+            "widgets_values": [lora2["lora_name"], lora2["strength_model"], lora2["strength_clip"]],
+        },
+        {
+            "id": 6, "type": "LoraLoader", "pos": [1130, 40], "size": [320, 126],
+            "flags": {}, "order": 5, "mode": 0,
+            "inputs": [{"name": "model", "type": "MODEL", "link": 5}, {"name": "clip", "type": "CLIP", "link": 6}],
+            "outputs": [{"name": "MODEL", "type": "MODEL", "links": [9], "slot_index": 0}, {"name": "CLIP", "type": "CLIP", "links": [7, 8], "slot_index": 1}],
+            "properties": {"Node name for S&R": "LoraLoader"},
+            "widgets_values": [lora3["lora_name"], lora3["strength_model"], lora3["strength_clip"]],
+        },
+        {
+            "id": 7, "type": "CLIPTextEncode", "pos": [1500, 40], "size": [420, 200],
+            "flags": {}, "order": 6, "mode": 0,
+            "inputs": [{"name": "clip", "type": "CLIP", "link": 7}],
+            "outputs": [{"name": "CONDITIONING", "type": "CONDITIONING", "links": [10], "slot_index": 0}],
+            "properties": {"Node name for S&R": "CLIPTextEncode"},
+            "widgets_values": [positive_prompt],
+        },
+        {
+            "id": 8, "type": "CLIPTextEncode", "pos": [1500, 280], "size": [420, 200],
+            "flags": {}, "order": 7, "mode": 0,
+            "inputs": [{"name": "clip", "type": "CLIP", "link": 8}],
+            "outputs": [{"name": "CONDITIONING", "type": "CONDITIONING", "links": [11], "slot_index": 0}],
+            "properties": {"Node name for S&R": "CLIPTextEncode"},
+            "widgets_values": [negative_prompt],
+        },
+        {
+            "id": 9, "type": "EmptyLatentImage", "pos": [1500, 520], "size": [320, 106],
+            "flags": {}, "order": 8, "mode": 0,
+            "outputs": [{"name": "LATENT", "type": "LATENT", "links": [12], "slot_index": 0}],
+            "properties": {"Node name for S&R": "EmptyLatentImage"},
+            "widgets_values": [FIXED_LATENT["width"], FIXED_LATENT["height"], FIXED_LATENT["batch_size"]],
+        },
+        {
+            "id": 10, "type": "KSampler", "pos": [1980, 120], "size": [320, 262],
+            "flags": {}, "order": 9, "mode": 0,
+            "inputs": [
+                {"name": "model", "type": "MODEL", "link": 9},
+                {"name": "positive", "type": "CONDITIONING", "link": 10},
+                {"name": "negative", "type": "CONDITIONING", "link": 11},
+                {"name": "latent_image", "type": "LATENT", "link": 12},
+            ],
+            "outputs": [{"name": "LATENT", "type": "LATENT", "links": [13], "slot_index": 0}],
+            "properties": {"Node name for S&R": "KSampler"},
+            "widgets_values": [
+                actual_seed,
+                "fixed",
+                FIXED_SAMPLER["steps"],
+                FIXED_SAMPLER["cfg"],
+                FIXED_SAMPLER["sampler_name"],
+                FIXED_SAMPLER["scheduler"],
+                FIXED_SAMPLER["denoise"],
+            ],
+        },
+        {
+            "id": 11, "type": "VAEDecode", "pos": [2350, 160], "size": [210, 46],
+            "flags": {}, "order": 10, "mode": 0,
+            "inputs": [{"name": "samples", "type": "LATENT", "link": 13}, {"name": "vae", "type": "VAE", "link": 14}],
+            "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [15], "slot_index": 0}],
+            "properties": {"Node name for S&R": "VAEDecode"},
+        },
+        {
+            "id": 12, "type": "SaveImage", "pos": [2610, 160], "size": [320, 270],
+            "flags": {}, "order": 11, "mode": 0,
+            "inputs": [{"name": "images", "type": "IMAGE", "link": 15}],
+            "properties": {"Node name for S&R": "SaveImage"},
+            "widgets_values": [filename_prefix],
+        },
+    ]
+
+    workflow = {
+        "last_node_id": 12,
+        "last_link_id": 15,
+        "nodes": nodes,
+        "links": links,
+        "groups": [],
+        "config": {},
+        "extra": {
+            "ds": {"scale": 0.75, "offset": [0, 0]},
+            "coach_tool": "flex_demand_coach.py",
+        },
+        "version": 0.4,
+    }
+
+    return api_prompt, workflow, actual_seed
+
+
+# ==============================================================================
+# 7. 纯标准库 PNG Chunk 解析与双字段 (prompt + workflow) 校验
+# ==============================================================================
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def read_png_text_chunks(png_path: Path) -> Dict[str, str]:
+    data = png_path.read_bytes()
+    if len(data) < 8 or data[:8] != PNG_SIGNATURE:
+        raise ValueError(f"非合法 PNG 文件: {png_path}")
+
+    chunks: Dict[str, str] = {}
+    pos = 8
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8].decode("latin1")
+        chunk_data = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+
+        if ctype == "tEXt":
+            nul = chunk_data.find(b"\x00")
+            if nul != -1:
+                key = chunk_data[:nul].decode("latin1")
+                val = chunk_data[nul + 1 :].decode("utf-8", errors="replace")
+                chunks[key] = val
+        elif ctype == "zTXt":
+            nul = chunk_data.find(b"\x00")
+            if nul != -1 and nul + 2 <= len(chunk_data):
+                key = chunk_data[:nul].decode("latin1")
+                comp_method = chunk_data[nul + 1]
+                payload = chunk_data[nul + 2 :]
+                if comp_method == 0:
+                    val = zlib.decompress(payload).decode("utf-8", errors="replace")
+                    chunks[key] = val
+        elif ctype == "iTXt":
+            nul = chunk_data.find(b"\x00")
+            if nul != -1 and nul + 3 <= len(chunk_data):
+                key = chunk_data[:nul].decode("utf-8", errors="replace")
+                comp_flag = chunk_data[nul + 1]
+                comp_method = chunk_data[nul + 2]
+                rest = chunk_data[nul + 3 :]
+                p1 = rest.find(b"\x00")
+                if p1 != -1:
+                    rest2 = rest[p1 + 1 :]
+                    p2 = rest2.find(b"\x00")
+                    if p2 != -1:
+                        text_bytes = rest2[p2 + 1 :]
+                        if comp_flag == 1 and comp_method == 0:
+                            text_bytes = zlib.decompress(text_bytes)
+                        chunks[key] = text_bytes.decode("utf-8", errors="replace")
+        elif ctype == "IEND":
+            break
+    return chunks
+
+
+def verify_png_metadata(png_path: Path) -> Dict[str, Any]:
+    chunks = read_png_text_chunks(png_path)
+    missing = [k for k in ("prompt", "workflow") if k not in chunks]
+    if missing:
+        raise ValueError(
+            f"PNG 元数据校验失败（缺少关键字段 {missing}）。实际包含字段: {list(chunks.keys())}"
+        )
+
+    try:
+        prompt_json = json.loads(chunks["prompt"])
+        workflow_json = json.loads(chunks["workflow"])
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"PNG 元数据 prompt/workflow 非合法 JSON: {exc}") from exc
+
+    errors: List[str] = []
+    if prompt_json.get("1", {}).get("inputs", {}).get("unet_name") != FIXED_MODELS["unet_name"]:
+        errors.append("UNET 模型与铁律不符")
+    if prompt_json.get("2", {}).get("inputs", {}).get("clip_name") != FIXED_MODELS["clip_name"]:
+        errors.append("CLIP 模型与铁律不符")
+    if prompt_json.get("3", {}).get("inputs", {}).get("vae_name") != FIXED_MODELS["vae_name"]:
+        errors.append("VAE 模型与铁律不符")
+
+    expected_chain = [("4", FIXED_LORAS[0]), ("5", FIXED_LORAS[1]), ("6", FIXED_LORAS[2])]
+    for nid, spec in expected_chain:
+        inp = prompt_json.get(nid, {}).get("inputs", {})
+        if inp.get("lora_name") != spec["lora_name"]:
+            errors.append(f"节点 {nid} LoRA 名称应为 {spec['lora_name']}，实际为 {inp.get('lora_name')}")
+        if abs(float(inp.get("strength_model", -1)) - spec["strength_model"]) > 1e-6:
+            errors.append(f"节点 {nid} strength_model 应为 {spec['strength_model']}，实际为 {inp.get('strength_model')}")
+        if abs(float(inp.get("strength_clip", -1)) - spec["strength_clip"]) > 1e-6:
+            errors.append(f"节点 {nid} strength_clip 应为 {spec['strength_clip']}，实际为 {inp.get('strength_clip')}")
+
+    ks = prompt_json.get("10", {}).get("inputs", {})
+    if ks.get("steps") != 36 or abs(float(ks.get("cfg", 0)) - 5.5) > 1e-6 or ks.get("sampler_name") != "er_sde" or ks.get("scheduler") != "simple":
+        errors.append(f"KSampler 参数与铁律不符: {ks}")
+
+    lat = prompt_json.get("9", {}).get("inputs", {})
+    if lat.get("width") != 768 or lat.get("height") != 1024 or lat.get("batch_size") != 1:
+        errors.append(f"EmptyLatentImage 尺寸应为 768x1024x1，实际为 {lat}")
+
+    if not isinstance(workflow_json.get("nodes"), list) or len(workflow_json["nodes"]) < 12:
+        errors.append("workflow.nodes 结构不完整")
+
+    if errors:
+        raise ValueError("PNG 元数据回读铁律核验失败:\n- " + "\n- ".join(errors))
+
+    return {
+        "file": str(png_path),
+        "chunk_keys": list(chunks.keys()),
+        "has_prompt": True,
+        "has_workflow": True,
+        "workflow_node_count": len(workflow_json.get("nodes", [])),
+        "seed": ks.get("seed"),
+        "verified_invariants": True,
+    }
+
+
+# ==============================================================================
+# 8. ComfyUI HTTP 客户端（提交 -> 轮询 -> 下载 -> 回读验证）
+# ==============================================================================
+
+def http_json(url: str, method: str = "GET", body: Optional[Dict[str, Any]] = None, timeout: int = 30) -> Dict[str, Any]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def http_download(url: str, dest: Path, timeout: int = 60) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        dest.write_bytes(resp.read())
+    return dest
+
+
+def run_comfyui_generation(
+    server_url: str,
+    char_profile: Dict[str, Any],
+    all_chars: Dict[str, Dict[str, Any]],
+    outfit_id: str,
+    outfit_layer: str,
+    pose_layer: str,
+    memory: MemoryBank,
+    output_dir: Path,
+    seed: Optional[int] = None,
+    prefix: Optional[str] = None,
+    poll_interval: float = 1.5,
+    timeout_sec: int = 600,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    report = audit_pose_and_extras(
+        pose_layer,
+        memory,
+        char_profile=char_profile,
+        all_chars=all_chars,
+        outfit_layer=outfit_layer,
+    )
+    if not report.passed:
+        raise RuntimeError(f"出图前铁律/防串词审计未通过，已拒绝发送至 ComfyUI：\n{report.format_text()}")
+
+    forbidden_tags = str(char_profile.get("forbidden_tags", ""))
+    positive_prompt, negative_prompt = assemble_full_prompt(
+        identity_layer=char_profile["identity_layer"],
+        outfit_layer=outfit_layer,
+        pose_layer=pose_layer,
+        forbidden_tags=forbidden_tags,
+    )
+    file_prefix = prefix or f"flex_{char_profile['id']}_{outfit_id}"
+    api_prompt, workflow, actual_seed = build_comfyui_payload(
+        positive_prompt=positive_prompt,
+        negative_prompt=negative_prompt,
+        seed=seed,
+        filename_prefix=file_prefix,
+    )
+
+    client_id = str(uuid.uuid4())
+    submission = {
+        "prompt": api_prompt,
+        "client_id": client_id,
+        "extra_data": {
+            "extra_pnginfo": {
+                "workflow": workflow,
+            }
+        },
+    }
+
+    if dry_run:
+        return {
+            "mode": "dry_run",
+            "character": {
+                "id": char_profile["id"],
+                "name": char_profile["name"],
+                "source": char_profile.get("source", "builtin"),
+            },
+            "outfit": outfit_id,
+            "seed": actual_seed,
+            "audit_warnings": [i.message for i in report.issues],
+            "positive_prompt": positive_prompt,
+            "negative_prompt": negative_prompt,
+            "submission_payload": submission,
+        }
+
+    base = server_url.rstrip("/")
+    resp = http_json(f"{base}/prompt", method="POST", body=submission)
+    prompt_id = resp.get("prompt_id")
+    if not prompt_id:
+        raise RuntimeError(f"ComfyUI /prompt 未返回 prompt_id: {resp}")
+
+    deadline = time.time() + timeout_sec
+    history_entry: Optional[Dict[str, Any]] = None
+    while time.time() < deadline:
+        hist = http_json(f"{base}/history/{prompt_id}", method="GET")
+        if prompt_id in hist:
+            history_entry = hist[prompt_id]
+            status = history_entry.get("status", {})
+            if status.get("status_str") == "error":
+                raise RuntimeError(f"ComfyUI 执行报错: {json.dumps(status, ensure_ascii=False)}")
+            if history_entry.get("outputs"):
+                break
+        time.sleep(poll_interval)
+
+    if not history_entry or not history_entry.get("outputs"):
+        raise TimeoutError(f"轮询 ComfyUI /history/{prompt_id} 超时（{timeout_sec}s）")
+
+    downloaded_verifications: List[Dict[str, Any]] = []
+    for _node_id, node_out in history_entry["outputs"].items():
+        for img in node_out.get("images", []):
+            filename = img["filename"]
+            subfolder = img.get("subfolder", "")
+            img_type = img.get("type", "output")
+            qs = urllib.parse.urlencode({"filename": filename, "subfolder": subfolder, "type": img_type})
+            local_path = output_dir / filename
+            http_download(f"{base}/view?{qs}", local_path)
+            verification = verify_png_metadata(local_path)
+            downloaded_verifications.append(verification)
+
+    if not downloaded_verifications:
+        raise RuntimeError(f"任务 {prompt_id} 已完成但未找到可下载图像。")
+
+    return {
+        "mode": "executed",
+        "prompt_id": prompt_id,
+        "character": {
+            "id": char_profile["id"],
+            "name": char_profile["name"],
+            "source": char_profile.get("source", "builtin"),
+        },
+        "outfit": outfit_id,
+        "seed": actual_seed,
+        "audit_warnings": [i.message for i in report.issues],
+        "positive_prompt": positive_prompt,
+        "negative_prompt": negative_prompt,
+        "verified_images": downloaded_verifications,
+    }
+
+
+# ==============================================================================
+# 9. CLI 入口
+# ==============================================================================
+
+def build_cli() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="多角色灵活需求动作拆解教练 + JSONL 错题记忆库 + Anima ComfyUI 全链路出图验证工具"
+    )
+    parser.add_argument(
+        "--memory",
+        type=Path,
+        default=DEFAULT_MEMORY_PATH,
+        help=f"JSONL 记忆库路径（默认: {DEFAULT_MEMORY_PATH}）",
+    )
+    parser.add_argument(
+        "--profiles",
+        type=Path,
+        default=DEFAULT_PROFILES_PATH,
+        help=f"外部多角色/服装扩展 JSON 路径（默认: {DEFAULT_PROFILES_PATH}）",
+    )
+    parser.add_argument(
+        "--localstorage-json",
+        default=None,
+        help=f"页面 localStorage 导出的 JSON 文件路径或 JSON 字符串（默认检测: {DEFAULT_LOCALSTORAGE_PATH}）",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_coach = sub.add_parser("coach", help="按五维度灵活拆解需求与抓取 Tag，输出多组差异化候选")
+    p_coach.add_argument("--character", default="char-lan", help="角色 ID、中文名或别名（默认: char-lan/蓝）")
+    p_coach.add_argument("--outfit", default=None, help="服装预设 ID（不传则使用角色默认服装）")
+    p_coach.add_argument("--custom-outfit", default="", help="自定义服装层标签（覆盖 --outfit）")
+    p_coach.add_argument("--demand", required=True, help="自然语言需求描述")
+    p_coach.add_argument("--tags", default="", help="抓取到的参考 Tag（逗号分隔）")
+    p_coach.add_argument("--framing", choices=["auto", "sitting", "waist", "closeup"], default="auto", help="构图偏好")
+    p_coach.add_argument("--count", type=int, default=4, help="输出候选组数（1-4）")
+    p_coach.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+
+    p_audit = sub.add_parser("audit", help="审查姿态提示词、角色与服装是否违反铁律、跨角色串词或触发历史错题")
+    p_audit.add_argument("--character", default="char-lan", help="角色 ID、中文名或别名（默认: char-lan/蓝）")
+    p_audit.add_argument("--outfit", default=None, help="服装预设 ID")
+    p_audit.add_argument("--custom-outfit", default="", help="自定义服装层标签")
+    p_audit.add_argument("--pose", required=True, help="姿态与情绪层提示词")
+    p_audit.add_argument("--extra-neg", default="", help="附加负向词（用于检查是否违规新增体型词）")
+
+    sub.add_parser("list-characters", help="列出当前可用的多角色档案（含专属负向）与服装预设")
+
+    p_ac = sub.add_parser("add-character", help="新增或覆盖角色档案到外部 character_profiles.json")
+    p_ac.add_argument("--id", required=True, help="角色 ID（如 char-new）")
+    p_ac.add_argument("--name", required=True, help="角色名称")
+    p_ac.add_argument("--identity", required=True, help="角色固定外貌层（禁止体型/骨架/年龄词）")
+    p_ac.add_argument("--forbidden", default="", help="角色专属防串词负向 forbiddenTags")
+    p_ac.add_argument("--default-outfit", default="softgirl_sailor", help="默认服装预设 ID")
+    p_ac.add_argument("--aliases", default="", help="别名（逗号分隔）")
+    p_ac.add_argument("--notes", default="", help="角色备注")
+
+    p_ao = sub.add_parser("add-outfit", help="新增服装预设到外部 character_profiles.json")
+    p_ao.add_argument("--id", required=True, help="服装预设 ID")
+    p_ao.add_argument("--name", required=True, help="服装名称")
+    p_ao.add_argument("--outfit", required=True, help="服装层标签（禁止体型/骨架/年龄词）")
+
+    p_err = sub.add_parser("add-mistake", help="录入全局或指定角色的错题记录到 JSONL 记忆库")
+    p_err.add_argument("--character", default="*", help="适用范围：'*' 表示全局，或填角色 ID（如 char-lan / char-yi）")
+    p_err.add_argument("--category", required=True, choices=["framing_and_posture", "torso_and_support", "head_and_gaze", "limbs_spatial", "lighting_and_atmosphere", "global"])
+    p_err.add_argument("--triggers", required=True, help="触发错题的词，逗号分隔")
+    p_err.add_argument("--companions", default="", help="若属于需伴随词才能成立的动作，填伴随词（逗号分隔）")
+    p_err.add_argument("--conflict-pair", default="", help="若属于互斥词对，填两个词（逗号分隔）")
+    p_err.add_argument("--fix", required=True, help="修正方法说明")
+    p_err.add_argument("--reason", required=True, help="错误原因/踩坑复盘")
+    p_err.add_argument("--bad-example", default="", help="错误示范")
+    p_err.add_argument("--good-example", default="", help="正确示范")
+
+    p_good = sub.add_parser("add-good", help="录入全局或指定角色的好动作片段到 JSONL 记忆库")
+    p_good.add_argument("--character", default="*", help="适用范围：'*' 表示全局，或填角色 ID（如 char-lan）")
+    p_good.add_argument("--category", required=True, choices=["framing_and_posture", "torso_and_support", "head_and_gaze", "limbs_spatial", "lighting_and_atmosphere"])
+    p_good.add_argument("--keywords", required=True, help="检索关键词（中英文逗号分隔）")
+    p_good.add_argument("--tags", required=True, help="动作标签（英文逗号分隔）")
+    p_good.add_argument("--note", required=True, help="适用场景与防僵硬说明")
+
+    p_list = sub.add_parser("list-memory", help="查看或检索 JSONL 记忆库")
+    p_list.add_argument("--kind", choices=["all", "mistake", "good_pose"], default="all")
+    p_list.add_argument("--character", default="", help="按角色 ID 过滤（空则显示全部，'*' 仅全局）")
+    p_list.add_argument("--query", default="", help="按关键词过滤")
+
+    p_gen = sub.add_parser("generate", help="执行 ComfyUI 全链路出图 + 下载 + PNG 元数据回读验证")
+    p_gen.add_argument("--character", default="char-lan", help="角色 ID、中文名或别名（默认: char-lan/蓝）")
+    p_gen.add_argument("--outfit", default=None, help="服装预设 ID")
+    p_gen.add_argument("--custom-outfit", default="", help="自定义服装层标签")
+    p_gen.add_argument("--pose", default="", help="直接传入姿态与情绪层提示词")
+    p_gen.add_argument("--demand", default="", help="若未传 --pose，可根据 --demand 自动生成并选用候选")
+    p_gen.add_argument("--tags", default="", help="配合 --demand 使用的参考 Tag")
+    p_gen.add_argument("--candidate", type=int, default=1, help="配合 --demand 选用第几组候选（默认 1）")
+    p_gen.add_argument("--server", default="http://127.0.0.1:8188", help="ComfyUI 服务地址")
+    p_gen.add_argument("--seed", type=int, default=None, help="随机种子（不传则随机）")
+    p_gen.add_argument("--output-dir", type=Path, default=Path("./outputs"), help="图片下载目录")
+    p_gen.add_argument("--prefix", default=None, help="SaveImage 文件名前缀")
+    p_gen.add_argument("--dry-run", action="store_true", help="仅打印完整 API + workflow 请求体，不实际提交 ComfyUI")
+
+    p_ver = sub.add_parser("verify-png", help="回读本地 PNG chunk 验证 prompt 与 workflow 元数据")
+    p_ver.add_argument("png_path", type=Path, help="本地 PNG 文件路径")
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_cli()
+    args = parser.parse_args(argv)
+    memory = MemoryBank(args.memory)
+    chars, outfits = load_merged_profiles(args.profiles, args.localstorage_json)
+
+    if args.command == "list-characters":
+        print("=== 可用角色档案 (CHARACTER_PROFILES) ===")
+        for cid, p in chars.items():
+            src = p.get("source", "builtin")
+            print(f"- {cid} | 名称: {p.get('name')} | 来源: {src} | 默认服装: {p.get('default_outfit')} | 别名: {p.get('aliases')}")
+            print(f"  外貌层: {p.get('identity_layer')}")
+            print(f"  专属负向: {p.get('forbidden_tags', '')}")
+        print("\n=== 可用服装预设 (OUTFIT_PRESETS) ===")
+        for oid, o in outfits.items():
+            print(f"- {oid} | 名称: {o.get('name')}")
+            print(f"  服装层: {o.get('outfit_layer')}")
+        return 0
+
+    if args.command == "add-character":
+        path = save_character_to_file(
+            char_id=args.id,
+            name=args.name,
+            identity_layer=args.identity,
+            forbidden_tags=args.forbidden,
+            default_outfit=args.default_outfit,
+            aliases=split_tags(args.aliases),
+            notes=args.notes,
+            profiles_file=args.profiles,
+        )
+        print(f"已保存角色 '{args.id}' ({args.name}) 到 {path}")
+        return 0
+
+    if args.command == "add-outfit":
+        path = save_outfit_to_file(
+            outfit_id=args.id,
+            name=args.name,
+            outfit_layer=args.outfit,
+            profiles_file=args.profiles,
+        )
+        print(f"已保存服装预设 '{args.id}' ({args.name}) 到 {path}")
+        return 0
+
+    if args.command == "coach":
+        char_prof = resolve_character_profile(args.character, chars)
+        outfit_id, outfit_layer = resolve_outfit_layer(char_prof, outfits, args.outfit, args.custom_outfit)
+        res = generate_pose_candidates(
+            demand=args.demand,
+            scraped_tags=args.tags,
+            memory=memory,
+            char_profile=char_prof,
+            all_chars=chars,
+            outfit_name=outfit_id,
+            outfit_layer=outfit_layer,
+            framing_mode=args.framing,
+            count=args.count,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        print(f"=== 需求拆解 | 角色: {char_prof['name']}({char_prof['id']}) [来源:{char_prof.get('source', 'builtin')}] | 服装: {outfit_id} ===")
+        print(f"需求: {res['demand']}")
+        print(f"自动并入专属负向: {res['character']['forbidden_tags']}")
+        if res["sanitize_notes"]:
+            print("\n[抓取 Tag 清洗、防串词与错题拦截提醒]")
+            for n in res["sanitize_notes"]:
+                print(f"  * {n}")
+        if res["matched_good_poses"]:
+            print("\n[命中的历史好动作片段参考]")
+            for g in res["matched_good_poses"]:
+                print(f"  * ({g['id']}|角色:{g['character']}|{g['category']}) {', '.join(g['tags'])} -- {g['note']}")
+        for c in res["candidates"]:
+            print(f"\n--- 候选 {c['index']}: {c['title']} ({'PASS' if c['audit_passed'] else 'FAIL'}) ---")
+            print(f"设计思路: {c['rationale']}")
+            for k, v in c["dimensions"].items():
+                print(f"  {k}: {', '.join(v)}")
+            print(f"姿态与情绪层: {c['pose_layer']}")
+            print(f"完整正向提示词: {c['positive_prompt']}")
+            print(f"完整负向提示词: {c['negative_prompt']}")
+            if c["audit_issues"]:
+                for iss in c["audit_issues"]:
+                    print(f"  [提醒:{iss['severity']}|{iss['rule_id']}] {iss['message']} -> {iss['suggestion']}")
+        return 0
+
+    if args.command == "audit":
+        char_prof = resolve_character_profile(args.character, chars)
+        _oid, outfit_layer = resolve_outfit_layer(char_prof, outfits, args.outfit, args.custom_outfit)
+        report = audit_pose_and_extras(
+            args.pose,
+            memory,
+            char_profile=char_prof,
+            all_chars=chars,
+            outfit_layer=outfit_layer,
+            extra_negative=args.extra_neg,
+        )
+        print(f"[审计目标角色: {char_prof['name']}({char_prof['id']})]")
+        print(report.format_text())
+        return 0 if report.passed else 2
+
+    if args.command == "add-mistake":
+        rec: Dict[str, Any] = {
+            "kind": "mistake",
+            "character": args.character,
+            "category": args.category,
+            "triggers": split_tags(args.triggers),
+            "fix": args.fix,
+            "reason": args.reason,
+        }
+        if args.companions:
+            rec["require_any_companion"] = split_tags(args.companions)
+        if args.conflict_pair:
+            rec["conflict_pair"] = split_tags(args.conflict_pair)
+        if args.bad_example:
+            rec["bad_example"] = args.bad_example
+        if args.good_example:
+            rec["good_example"] = args.good_example
+        saved = memory.append(rec)
+        print(f"已录入错题 {saved['id']} (作用范围: {saved['character']}) 到 {memory.path}")
+        return 0
+
+    if args.command == "add-good":
+        rec = {
+            "kind": "good_pose",
+            "character": args.character,
+            "category": args.category,
+            "keywords": split_tags(args.keywords),
+            "tags": split_tags(args.tags),
+            "note": args.note,
+        }
+        saved = memory.append(rec)
+        print(f"已录入好动作 {saved['id']} (作用范围: {saved['character']}) 到 {memory.path}")
+        return 0
+
+    if args.command == "list-memory":
+        q = args.query.lower()
+        target_char = args.character.strip().lower()
+        for r in memory.records:
+            if args.kind != "all" and r.get("kind") != args.kind:
+                continue
+            if target_char and str(r.get("character", "*")).strip().lower() not in (target_char, "*"):
+                continue
+            blob = json.dumps(r, ensure_ascii=False).lower()
+            if q and q not in blob:
+                continue
+            print(json.dumps(r, ensure_ascii=False))
+        return 0
+
+    if args.command == "generate":
+        char_prof = resolve_character_profile(args.character, chars)
+        outfit_id, outfit_layer = resolve_outfit_layer(char_prof, outfits, args.outfit, args.custom_outfit)
+        pose_layer = args.pose.strip()
+        if not pose_layer:
+            if not args.demand.strip():
+                parser.error("generate 必须提供 --pose 或 --demand")
+            coached = generate_pose_candidates(
+                demand=args.demand,
+                scraped_tags=args.tags,
+                memory=memory,
+                char_profile=char_prof,
+                all_chars=chars,
+                outfit_name=outfit_id,
+                outfit_layer=outfit_layer,
+                count=max(1, args.candidate),
+            )
+            chosen = coached["candidates"][args.candidate - 1]
+            pose_layer = chosen["pose_layer"]
+            print(
+                f"[自动选用候选 {chosen['index']}: {chosen['title']} | 角色: {char_prof['name']}({char_prof['id']}) | 服装: {outfit_id}]",
+                file=sys.stderr,
+            )
+
+        try:
+            result = run_comfyui_generation(
+                server_url=args.server,
+                char_profile=char_prof,
+                all_chars=chars,
+                outfit_id=outfit_id,
+                outfit_layer=outfit_layer,
+                pose_layer=pose_layer,
+                memory=memory,
+                output_dir=args.output_dir,
+                seed=args.seed,
+                prefix=args.prefix,
+                dry_run=args.dry_run,
+            )
+        except (RuntimeError, TimeoutError, ValueError, urllib.error.URLError) as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
+
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "verify-png":
+        try:
+            info = verify_png_metadata(args.png_path)
+        except ValueError as exc:
+            print(f"[FAIL] {exc}", file=sys.stderr)
+            return 2
+        print("[PASS] PNG 元数据双字段与铁律回读校验通过:")
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
